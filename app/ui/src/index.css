@@ -1,0 +1,83 @@
+@import "tailwindcss";
+
+:root {
+  color-scheme: light dark;
+  --cf-bg: rgba(245, 247, 248, 0.86);
+  --cf-surface: rgba(255, 255, 255, 0.88);
+  --cf-surface-muted: rgba(236, 240, 242, 0.78);
+  --cf-border: rgba(15, 23, 42, 0.1);
+  --cf-text: #111827;
+  --cf-text-muted: #4b5563;
+  --cf-accent: #0f766e;
+  --cf-accent-fg: #ffffff;
+  --cf-danger-bg: rgba(220, 38, 38, 0.08);
+  --cf-danger-border: rgba(220, 38, 38, 0.35);
+  --cf-danger-text: #991b1b;
+}
+
+html[data-theme="dark"] {
+  --cf-bg: rgba(19, 23, 26, 0.86);
+  --cf-surface: rgba(30, 36, 41, 0.88);
+  --cf-surface-muted: rgba(39, 46, 52, 0.78);
+  --cf-border: rgba(255, 255, 255, 0.11);
+  --cf-text: #f3f4f6;
+  --cf-text-muted: #9ca3af;
+  --cf-accent: #2dd4bf;
+  --cf-accent-fg: #082f2c;
+  --cf-danger-bg: rgba(239, 68, 68, 0.14);
+  --cf-danger-border: rgba(248, 113, 113, 0.35);
+  --cf-danger-text: #fecaca;
+}
+
+@media (prefers-color-scheme: dark) {
+  html[data-theme="auto"] {
+    --cf-bg: rgba(19, 23, 26, 0.86);
+    --cf-surface: rgba(30, 36, 41, 0.88);
+    --cf-surface-muted: rgba(39, 46, 52, 0.78);
+    --cf-border: rgba(255, 255, 255, 0.11);
+    --cf-text: #f3f4f6;
+    --cf-text-muted: #9ca3af;
+    --cf-accent: #2dd4bf;
+    --cf-accent-fg: #082f2c;
+    --cf-danger-bg: rgba(239, 68, 68, 0.14);
+    --cf-danger-border: rgba(248, 113, 113, 0.35);
+    --cf-danger-text: #fecaca;
+  }
+}
+
+body {
+  margin: 0;
+  font-family: "Segoe UI Variable", "Segoe UI", system-ui, -apple-system, sans-serif;
+  background-color: var(--cf-bg);
+  color: var(--cf-text);
+  line-height: 1.5;
+  -webkit-font-smoothing: antialiased;
+}
+
+.font-mono-path {
+  font-family: "Cascadia Mono", Consolas, ui-monospace, monospace;
+}
+
+.cf-card {
+  background-color: var(--cf-surface);
+  border: 1px solid var(--cf-border);
+  border-radius: 0.75rem;
+}
+
+.cf-focus:focus-visible {
+  outline: 2px solid var(--cf-accent);
+  outline-offset: 2px;
+}
+
+@media (forced-colors: active) {
+  .cf-card {
+    border: 1px solid CanvasText;
+  }
+}
+
+@media (prefers-reduced-motion: reduce) {
+  * {
+    animation-duration: 0.01ms !important;
+    transition-duration: 0.01ms !important;
+  }
+}

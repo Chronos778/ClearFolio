@@ -1,0 +1,24 @@
+# Rust / Cargo
+/target/
+**/target/
+**/*.rs.bk
+
+# Node / Vite / Tauri
+app/ui/node_modules/
+app/ui/dist/
+app/src-tauri/gen/
+
+# Local test artifacts & databases
+*.db
+*.db-wal
+*.db-shm
+.eval-tmp/
+eval/generated/
+models/
+third_party/pdfium/
+
+# OS / IDE
+.DS_Store
+Thumbs.db
+.vscode/
+.idea/

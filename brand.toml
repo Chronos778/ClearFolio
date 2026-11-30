@@ -1,0 +1,14 @@
+[app]
+name = "ClearFolio"
+cli_name = "clearfolio"
+identifier = "com.clearfolio.desktop"
+uri_scheme = "clearfolio"
+appdata_dir = "ClearFolio"
+vendor = "ClearFolio"
+tagline = "Private, on-device file naming and filing for Windows"
+
+[theme]
+accent_light = "#0F766E"
+accent_dark = "#2DD4BF"
+surface_light = "#F5F7F8"
+surface_dark = "#13171A"
