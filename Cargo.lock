@@ -101,6 +101,7 @@ checksum = "2cb931c189b85683d69a5cfad41d4d418671e1ac413dd209f3f2fc31e3cfd902"
 name = "app"
 version = "0.1.0"
 dependencies = [
+ "chrono",
  "engine",
  "serde",
  "serde_json",
@@ -108,6 +109,7 @@ dependencies = [
  "tauri-build",
  "tauri-plugin-single-instance",
  "tempfile",
+ "uuid",
  "windows",
 ]
 
@@ -666,10 +668,12 @@ name = "cli"
 version = "0.1.0"
 dependencies = [
  "anyhow",
+ "chrono",
  "clap",
  "engine",
  "serde",
  "serde_json",
+ "uuid",
 ]
 
 [[package]]

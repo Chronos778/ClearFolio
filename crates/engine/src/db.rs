@@ -13,6 +13,7 @@ use crate::traits::{EmbeddingRecord, Modality, VectorHit, VectorIndex};
 const MIGRATIONS: &[(i64, &str)] = &[
     (1, include_str!("../migrations/0001_init.sql")),
     (2, include_str!("../migrations/0002_m2_sort_loop.sql")),
+    (3, include_str!("../migrations/0003_m3_intelligence.sql")),
 ];
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -1005,6 +1006,155 @@ impl VectorIndex for Database {
                  WHERE e.file_id IS NULL OR e.model_id != ?2",
             )?;
             let rows = stmt.query_map(params![modality.as_str(), model_id], |r| r.get(0))?;
+            rows.collect::<Result<Vec<_>, _>>()
+        })
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct UserRuleRecord {
+    pub id: String,
+    pub name: String,
+    pub plain_language: String,
+    pub rule_json: String,
+    pub enabled: bool,
+    pub priority: i64,
+    pub created_at: String,
+    pub updated_at: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ModelPackRecord {
+    pub id: String,
+    pub kind: String,
+    pub display_name: String,
+    pub tier: String,
+    pub path: Option<String>,
+    pub sha256: Option<String>,
+    pub installed: bool,
+    pub updated_at: String,
+}
+
+impl Database {
+    pub fn insert_user_rule(&self, rule: &UserRuleRecord) -> EngineResult<()> {
+        self.with_conn("inserting user rule", |conn| {
+            conn.execute(
+                "INSERT INTO user_rules (id, name, plain_language, rule_json, enabled, priority, created_at, updated_at)
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)
+                 ON CONFLICT(id) DO UPDATE SET
+                   name = excluded.name,
+                   plain_language = excluded.plain_language,
+                   rule_json = excluded.rule_json,
+                   enabled = excluded.enabled,
+                   priority = excluded.priority,
+                   updated_at = excluded.updated_at",
+                params![
+                    rule.id,
+                    rule.name,
+                    rule.plain_language,
+                    rule.rule_json,
+                    i64::from(rule.enabled),
+                    rule.priority,
+                    rule.created_at,
+                    rule.updated_at,
+                ],
+            )?;
+            Ok(())
+        })
+    }
+
+    pub fn list_user_rules(&self, only_enabled: bool) -> EngineResult<Vec<UserRuleRecord>> {
+        self.with_conn("listing user rules", |conn| {
+            let sql = if only_enabled {
+                "SELECT id, name, plain_language, rule_json, enabled, priority, created_at, updated_at
+                 FROM user_rules WHERE enabled = 1 ORDER BY priority ASC, created_at ASC"
+            } else {
+                "SELECT id, name, plain_language, rule_json, enabled, priority, created_at, updated_at
+                 FROM user_rules ORDER BY priority ASC, created_at ASC"
+            };
+            let mut stmt = conn.prepare(sql)?;
+            let rows = stmt.query_map([], |r| {
+                Ok(UserRuleRecord {
+                    id: r.get(0)?,
+                    name: r.get(1)?,
+                    plain_language: r.get(2)?,
+                    rule_json: r.get(3)?,
+                    enabled: r.get::<_, i64>(4)? != 0,
+                    priority: r.get(5)?,
+                    created_at: r.get(6)?,
+                    updated_at: r.get(7)?,
+                })
+            })?;
+            rows.collect::<Result<Vec<_>, _>>()
+        })
+    }
+
+    pub fn set_user_rule_enabled(&self, id: &str, enabled: bool) -> EngineResult<bool> {
+        let now = Utc::now().to_rfc3339();
+        self.with_conn("toggling user rule", |conn| {
+            let changed = conn.execute(
+                "UPDATE user_rules SET enabled = ?1, updated_at = ?2 WHERE id = ?3",
+                params![i64::from(enabled), now, id],
+            )?;
+            Ok(changed > 0)
+        })
+    }
+
+    pub fn delete_user_rule(&self, id: &str) -> EngineResult<bool> {
+        self.with_conn("deleting user rule", |conn| {
+            let changed = conn.execute("DELETE FROM user_rules WHERE id = ?1", params![id])?;
+            Ok(changed > 0)
+        })
+    }
+
+    pub fn upsert_model_pack(&self, pack: &ModelPackRecord) -> EngineResult<()> {
+        self.with_conn("upserting model pack", |conn| {
+            conn.execute(
+                "INSERT INTO model_packs (id, kind, display_name, tier, path, sha256, installed, updated_at)
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)
+                 ON CONFLICT(id) DO UPDATE SET
+                   kind = excluded.kind,
+                   display_name = excluded.display_name,
+                   tier = excluded.tier,
+                   path = excluded.path,
+                   sha256 = excluded.sha256,
+                   installed = excluded.installed,
+                   updated_at = excluded.updated_at",
+                params![
+                    pack.id,
+                    pack.kind,
+                    pack.display_name,
+                    pack.tier,
+                    pack.path,
+                    pack.sha256,
+                    i64::from(pack.installed),
+                    pack.updated_at,
+                ],
+            )?;
+            Ok(())
+        })
+    }
+
+    pub fn list_model_packs(&self) -> EngineResult<Vec<ModelPackRecord>> {
+        self.with_conn("listing model packs", |conn| {
+            let mut stmt = conn.prepare(
+                "SELECT id, kind, display_name, tier, path, sha256, installed, updated_at
+                 FROM model_packs ORDER BY tier ASC, id ASC",
+            )?;
+            let rows = stmt.query_map([], |r| {
+                Ok(ModelPackRecord {
+                    id: r.get(0)?,
+                    kind: r.get(1)?,
+                    display_name: r.get(2)?,
+                    tier: r.get(3)?,
+                    path: r.get(4)?,
+                    sha256: r.get(5)?,
+                    installed: r.get::<_, i64>(6)? != 0,
+                    updated_at: r.get(7)?,
+                })
+            })?;
             rows.collect::<Result<Vec<_>, _>>()
         })
     }

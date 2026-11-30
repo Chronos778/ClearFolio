@@ -17,23 +17,29 @@ import {
   Moon,
   RefreshCw,
   ShieldAlert,
+  Sparkles,
   Sun,
 } from "lucide-react";
 import { BRAND } from "./brand";
 import { FolderSetupTab } from "./components/FolderSetupTab";
 import { BlockedTab, NotSureTab, ReviewTab } from "./components/QueueTabs";
+import { RulesTab } from "./components/RulesTab";
 import {
   parseError,
   type ActionableError,
   type AppStateDto,
   type ApplyReport,
+  type CompiledRuleDraft,
   type FolderMode,
+  type IntelligenceStatus,
   type JournalOpRecord,
   type NavTab,
   type SanitisePreviewDto,
   type SortProgress,
   type SortQueueItem,
   type ThemeMode,
+  type UserRuleRecord,
+  type WorkerReply,
 } from "./types";
 
 export default function App() {
@@ -43,6 +49,8 @@ export default function App() {
   const [reviewItems, setReviewItems] = useState<SortQueueItem[]>([]);
   const [notSureItems, setNotSureItems] = useState<SortQueueItem[]>([]);
   const [blockedItems, setBlockedItems] = useState<SortQueueItem[]>([]);
+  const [rules, setRules] = useState<UserRuleRecord[]>([]);
+  const [intelligence, setIntelligence] = useState<IntelligenceStatus | null>(null);
   const [batchDetails, setBatchDetails] = useState<Record<string, JournalOpRecord[]>>({});
   const [loading, setLoading] = useState(true);
   const [busy, setBusy] = useState(false);
@@ -71,19 +79,24 @@ export default function App() {
     setLoading(true);
     setError(null);
     try {
-      const [appState, rev, ns, cloud, locked, denied, neverTouch] = await Promise.all([
-        invoke<AppStateDto>("get_app_state"),
-        invoke<SortQueueItem[]>("list_queue_items", { status: "pending_review", limit: 300 }),
-        invoke<SortQueueItem[]>("list_queue_items", { status: "not_sure", limit: 300 }),
-        invoke<SortQueueItem[]>("list_queue_items", { status: "skipped_cloud", limit: 200 }),
-        invoke<SortQueueItem[]>("list_queue_items", { status: "parked_locked", limit: 200 }),
-        invoke<SortQueueItem[]>("list_queue_items", { status: "access_denied", limit: 200 }),
-        invoke<SortQueueItem[]>("list_queue_items", { status: "skipped_never_touch", limit: 200 }),
-      ]);
+      const [appState, rev, ns, cloud, locked, denied, neverTouch, userRules, intel] =
+        await Promise.all([
+          invoke<AppStateDto>("get_app_state"),
+          invoke<SortQueueItem[]>("list_queue_items", { status: "pending_review", limit: 300 }),
+          invoke<SortQueueItem[]>("list_queue_items", { status: "not_sure", limit: 300 }),
+          invoke<SortQueueItem[]>("list_queue_items", { status: "skipped_cloud", limit: 200 }),
+          invoke<SortQueueItem[]>("list_queue_items", { status: "parked_locked", limit: 200 }),
+          invoke<SortQueueItem[]>("list_queue_items", { status: "access_denied", limit: 200 }),
+          invoke<SortQueueItem[]>("list_queue_items", { status: "skipped_never_touch", limit: 200 }),
+          invoke<UserRuleRecord[]>("list_rules"),
+          invoke<IntelligenceStatus>("get_intelligence_status"),
+        ]);
       setState(appState);
       setReviewItems(rev);
       setNotSureItems(ns);
       setBlockedItems([...denied, ...locked, ...cloud, ...neverTouch]);
+      setRules(userRules);
+      setIntelligence(intel);
       if (appState.watchedFolders.length > 0 && tab === "folders" && rev.length > 0) {
         setTab("review");
       }
@@ -372,11 +385,75 @@ export default function App() {
     }
   };
 
+  const handlePreviewRule = async (plainLanguage: string): Promise<CompiledRuleDraft | null> => {
+    setError(null);
+    try {
+      return await invoke<CompiledRuleDraft>("preview_compile_rule", { plainLanguage });
+    } catch (e) {
+      setError(parseError(e));
+      return null;
+    }
+  };
+
+  const handleAddRule = async (plainLanguage: string, name?: string) => {
+    setBusy(true);
+    setError(null);
+    try {
+      await invoke<UserRuleRecord>("compile_and_add_rule", { plainLanguage, name });
+      setNotice("Saved plain-language rule.");
+      await loadAll();
+    } catch (e) {
+      setError(parseError(e));
+    } finally {
+      setBusy(false);
+    }
+  };
+
+  const handleToggleRule = async (id: string, enabled: boolean) => {
+    setBusy(true);
+    setError(null);
+    try {
+      await invoke<boolean>("toggle_rule", { id, enabled });
+      await loadAll();
+    } catch (e) {
+      setError(parseError(e));
+    } finally {
+      setBusy(false);
+    }
+  };
+
+  const handleDeleteRule = async (id: string) => {
+    setBusy(true);
+    setError(null);
+    try {
+      await invoke<boolean>("delete_rule", { id });
+      await loadAll();
+    } catch (e) {
+      setError(parseError(e));
+    } finally {
+      setBusy(false);
+    }
+  };
+
+  const handlePingWorker = async (): Promise<WorkerReply | null> => {
+    setBusy(true);
+    setError(null);
+    try {
+      return await invoke<WorkerReply>("ping_worker");
+    } catch (e) {
+      setError(parseError(e));
+      return null;
+    } finally {
+      setBusy(false);
+    }
+  };
+
   const blockedCount = blockedItems.length;
   const navItems: Array<{ id: NavTab; label: string; icon: typeof Activity; badge?: number }> = [
     { id: "review", label: "Review Queue", icon: Inbox, badge: reviewItems.length },
     { id: "not_sure", label: "Not Sure Inbox", icon: HelpCircle, badge: notSureItems.length },
     { id: "folders", label: "Folders & Setup", icon: FolderCog, badge: state?.watchedFolders.length },
+    { id: "rules", label: "Rules & AI", icon: Sparkles, badge: rules.length },
     { id: "blocked", label: "Skipped & Locked", icon: ShieldAlert, badge: blockedCount },
     { id: "history", label: "History & Undo", icon: History },
     { id: "overview", label: "Engine & Safety", icon: Activity },
@@ -598,6 +675,19 @@ export default function App() {
                 onScanFolder={handleScanFolder}
                 onConfirmFirstRun={handleConfirmFirstRun}
                 onRemoveFolder={handleRemoveFolder}
+              />
+            )}
+
+            {tab === "rules" && (
+              <RulesTab
+                rules={rules}
+                intelligence={intelligence}
+                busy={busy}
+                onPreviewRule={handlePreviewRule}
+                onAddRule={handleAddRule}
+                onToggleRule={handleToggleRule}
+                onDeleteRule={handleDeleteRule}
+                onPingWorker={handlePingWorker}
               />
             )}
 

@@ -12,7 +12,7 @@ use notify::{Event, RecursiveMode, Watcher, recommended_watcher};
 use serde::{Deserialize, Serialize};
 use uuid::Uuid;
 
-use crate::classifier::{RouteDisposition, classify_document};
+use crate::classifier::RouteDisposition;
 use crate::db::{Database, IndexedFileInput, QueueStatus, SortQueueItem, WatchedFolderInput};
 use crate::error::{EngineError, EngineResult};
 use crate::extractors::CompositeExtractor;
@@ -21,10 +21,12 @@ use crate::folders::{
     default_sorted_root, inspect_cloud_placeholder, should_skip_directory,
     validate_watched_folder_candidate,
 };
+use crate::intelligence::{StructuredFallbackLlm, classify_with_ensemble};
 use crate::journal::{Journal, PlannedMoveInput};
 use crate::naming::{NamingConfig, build_target_filename};
 use crate::ocr::WindowsOcrEngine;
 use crate::readiness::{ReadinessConfig, ReadinessTracker, ReadinessVerdict};
+use crate::rules::{evaluate_user_rules, render_rule_template};
 use crate::safety::{Win32FileOps, query_ntfs_file_id};
 use crate::sanitiser::sanitise_component;
 use crate::traits::FileOps;
@@ -366,9 +368,32 @@ impl SortOrchestrator {
                     let ntfs = query_ntfs_file_id(&path).ok();
                     let blake3 = fs.blake3_file(&path)?;
                     let extracted = self.extractor.extract_file(&path)?;
-                    let decision = classify_document(&path, &extracted);
-                    let proposed_name = build_target_filename(&path, &decision, &self.naming);
-                    let proposed_dest = compute_dest_dir(&folder, &decision);
+                    let llm = StructuredFallbackLlm;
+                    let mut decision = classify_with_ensemble(&path, &extracted, Some(&llm));
+                    let active_rules = self.db.list_user_rules(true).unwrap_or_default();
+                    let rule_match =
+                        evaluate_user_rules(&active_rules, &path, &extracted, &mut decision);
+                    let proposed_name =
+                        match rule_match.as_ref().and_then(|m| m.name_template.as_deref()) {
+                            Some(tpl) => render_rule_template(tpl, &path, &decision),
+                            None => build_target_filename(&path, &decision, &self.naming),
+                        };
+                    let proposed_dest =
+                        match rule_match.as_ref().and_then(|m| m.dest_subdir.as_deref()) {
+                            Some(sub) => {
+                                let root = folder
+                                    .destination_root
+                                    .as_deref()
+                                    .map(PathBuf::from)
+                                    .unwrap_or_else(|| default_sorted_root(&folder));
+                                let mut dest = root;
+                                for part in sub.split('/').filter(|p| !p.trim().is_empty()) {
+                                    dest.push(sanitise_component(part.trim()));
+                                }
+                                dest
+                            }
+                            None => compute_dest_dir(&folder, &decision),
+                        };
                     let decision_json =
                         serde_json::to_string(&decision).unwrap_or_else(|_| "{}".to_string());
                     let ext_str = path

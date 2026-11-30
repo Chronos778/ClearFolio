@@ -1,5 +1,5 @@
 export type ThemeMode = "auto" | "light" | "dark";
-export type NavTab = "review" | "not_sure" | "folders" | "blocked" | "history" | "overview";
+export type NavTab = "review" | "not_sure" | "folders" | "rules" | "blocked" | "history" | "overview";
 export type FolderMode = "off" | "suggest" | "auto";
 export type QueueStatus =
   | "pending_review"
@@ -200,6 +200,55 @@ export interface ActionableError {
   what: string;
   why: string;
   fix: string;
+}
+
+export interface UserRuleRecord {
+  id: string;
+  name: string;
+  plainLanguage: string;
+  ruleJson: string;
+  enabled: boolean;
+  priority: number;
+  createdAt: string;
+  updatedAt: string;
+}
+
+export interface CompiledRuleDraft {
+  description: string;
+  rule_json: Record<string, unknown>;
+}
+
+export interface ModelPackStatus {
+  id: string;
+  kind: string;
+  displayName: string;
+  tier: string;
+  installed: boolean;
+  path: string | null;
+}
+
+export interface OcrLanguage {
+  tag: string;
+  display_name: string;
+  provider: string;
+}
+
+export interface IntelligenceStatus {
+  activeTier: "Lite" | "Full";
+  modelsDir: string;
+  rapidocrAvailable: boolean;
+  llmAvailable: boolean;
+  onnxClassifierAvailable: boolean;
+  ocrLanguages: OcrLanguage[];
+  packs: ModelPackStatus[];
+}
+
+export interface WorkerReply {
+  ok: boolean;
+  app: string;
+  pid: number;
+  message: string;
+  payload: unknown;
 }
 
 export function parseDecision(raw: string | null): ClassificationDecision | null {

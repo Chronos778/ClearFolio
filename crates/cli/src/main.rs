@@ -3,19 +3,27 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use anyhow::Result;
+use chrono::Utc;
 use clap::{Parser, Subcommand};
 use engine::brand;
-use engine::classifier::classify_document;
-use engine::db::{Database, QueueStatus};
+use engine::db::{Database, QueueStatus, UserRuleRecord};
 use engine::extractors::CompositeExtractor;
 use engine::folders::{FolderMode, discover_known_folders};
+use engine::intelligence::{
+    StructuredFallbackLlm, classify_with_ensemble, discover_intelligence_status,
+};
 use engine::journal::Journal;
 use engine::naming::{NamingConfig, build_target_filename};
 use engine::ocr::WindowsOcrEngine;
+use engine::rules::{compile_plain_language_rule, evaluate_user_rules, render_rule_template};
 use engine::safety::Win32FileOps;
 use engine::sanitiser::sanitise_component;
 use engine::watcher::{FolderWatcher, SortOrchestrator};
+use engine::worker_client::{
+    DEFAULT_WORKER_MEMORY_CAP_BYTES, WorkerClient, resolve_worker_executable,
+};
 use serde::Serialize;
+use uuid::Uuid;
 
 #[derive(Debug, Parser)]
 #[command(name = brand::CLI_NAME, about = brand::TAGLINE, version)]
@@ -72,6 +80,50 @@ enum Commands {
         #[command(subcommand)]
         action: JournalCmd,
     },
+    /// Manage plain-language sorting rules
+    Rules {
+        #[command(subcommand)]
+        action: RuleCmd,
+    },
+    /// Query or test the isolated worker sidecar (Job Object + EcoQoS)
+    Worker {
+        #[command(subcommand)]
+        action: WorkerCmd,
+    },
+    /// Show active Intelligence Tier (Lite vs Full), OCR packs, and local model status
+    Intelligence,
+}
+
+#[derive(Debug, Subcommand)]
+enum RuleCmd {
+    /// List configured user rules
+    List,
+    /// Compile and save a plain-language rule
+    Add {
+        plain_language: String,
+        #[arg(long)]
+        name: Option<String>,
+        #[arg(long, default_value_t = 100)]
+        priority: i64,
+    },
+    /// Enable or disable a rule
+    Toggle {
+        id: String,
+        #[arg(long)]
+        disabled: bool,
+    },
+    /// Delete a rule
+    Delete { id: String },
+}
+
+#[derive(Debug, Subcommand)]
+enum WorkerCmd {
+    /// Spawn worker sidecar in Job Object + EcoQoS and ping it
+    Ping,
+    /// Query worker capabilities and active intelligence tier
+    Capabilities,
+    /// Classify a file using the isolated worker sidecar
+    Classify { path: PathBuf },
 }
 
 #[derive(Debug, Subcommand)]
@@ -219,8 +271,17 @@ fn main() -> Result<()> {
             let ocr = Arc::new(WindowsOcrEngine::new());
             let extractor = CompositeExtractor::with_ocr(ocr);
             let extracted = extractor.extract_file(&path)?;
-            let decision = classify_document(&path, &extracted);
-            let proposed = build_target_filename(&path, &decision, &NamingConfig::default());
+            let llm = StructuredFallbackLlm;
+            let mut decision = classify_with_ensemble(&path, &extracted, Some(&llm));
+            let db_rules = Database::open(&db_path)
+                .ok()
+                .and_then(|d| d.list_user_rules(true).ok())
+                .unwrap_or_default();
+            let rule_match = evaluate_user_rules(&db_rules, &path, &extracted, &mut decision);
+            let proposed = match rule_match.as_ref().and_then(|m| m.name_template.as_deref()) {
+                Some(tpl) => render_rule_template(tpl, &path, &decision),
+                None => build_target_filename(&path, &decision, &NamingConfig::default()),
+            };
             if cli.json {
                 println!(
                     "{}",
@@ -543,6 +604,150 @@ fn main() -> Result<()> {
                             println!("  skipped {}: {}", skip.path, skip.reason);
                         }
                     }
+                }
+            }
+        }
+        Commands::Rules { action } => {
+            let db = Database::open(&db_path)?;
+            match action {
+                RuleCmd::List => {
+                    let rules = db.list_user_rules(false)?;
+                    if cli.json {
+                        println!("{}", serde_json::to_string_pretty(&rules)?);
+                    } else if rules.is_empty() {
+                        println!("No plain-language rules configured yet.");
+                    } else {
+                        for r in rules {
+                            let state = if r.enabled { "enabled" } else { "disabled" };
+                            println!(
+                                "{} [{}] (p={}) {}: {}",
+                                r.id, state, r.priority, r.name, r.plain_language
+                            );
+                        }
+                    }
+                }
+                RuleCmd::Add {
+                    plain_language,
+                    name,
+                    priority,
+                } => {
+                    let draft = compile_plain_language_rule(&plain_language)?;
+                    let now = Utc::now().to_rfc3339();
+                    let id = Uuid::new_v4().to_string();
+                    let rule_name =
+                        name.unwrap_or_else(|| plain_language.chars().take(40).collect::<String>());
+                    let rec = UserRuleRecord {
+                        id: id.clone(),
+                        name: rule_name,
+                        plain_language: draft.description,
+                        rule_json: draft.rule_json.to_string(),
+                        enabled: true,
+                        priority,
+                        created_at: now.clone(),
+                        updated_at: now,
+                    };
+                    db.insert_user_rule(&rec)?;
+                    if cli.json {
+                        println!("{}", serde_json::to_string_pretty(&rec)?);
+                    } else {
+                        println!("Added rule {}: {}", rec.id, rec.rule_json);
+                    }
+                }
+                RuleCmd::Toggle { id, disabled } => {
+                    let updated = db.set_user_rule_enabled(&id, !disabled)?;
+                    if cli.json {
+                        println!(
+                            "{}",
+                            serde_json::to_string_pretty(
+                                &serde_json::json!({ "id": id, "updated": updated, "enabled": !disabled })
+                            )?
+                        );
+                    } else {
+                        println!("Rule {id} enabled={} (updated={updated})", !disabled);
+                    }
+                }
+                RuleCmd::Delete { id } => {
+                    let deleted = db.delete_user_rule(&id)?;
+                    if cli.json {
+                        println!(
+                            "{}",
+                            serde_json::to_string_pretty(
+                                &serde_json::json!({ "id": id, "deleted": deleted })
+                            )?
+                        );
+                    } else {
+                        println!("Deleted rule {id}: {deleted}");
+                    }
+                }
+            }
+        }
+        Commands::Worker { action } => {
+            let exe = resolve_worker_executable().ok_or_else(|| {
+                anyhow::anyhow!("Could not locate worker.exe; run `cargo build -p worker` first")
+            })?;
+            let mut client = WorkerClient::spawn(&exe, DEFAULT_WORKER_MEMORY_CAP_BYTES)?;
+            match action {
+                WorkerCmd::Ping => {
+                    let reply = client.ping()?;
+                    if cli.json {
+                        println!("{}", serde_json::to_string_pretty(&reply)?);
+                    } else {
+                        println!("Worker PID {} -> {}", reply.pid, reply.message);
+                    }
+                }
+                WorkerCmd::Capabilities => {
+                    let caps = client.capabilities()?;
+                    if cli.json {
+                        println!("{}", serde_json::to_string_pretty(&caps)?);
+                    } else {
+                        println!(
+                            "Tier: {:?} | Models dir: {}",
+                            caps.active_tier, caps.models_dir
+                        );
+                        for p in &caps.packs {
+                            println!(
+                                "  - {} [{}]: installed={}",
+                                p.display_name, p.tier, p.installed
+                            );
+                        }
+                    }
+                }
+                WorkerCmd::Classify { path } => {
+                    let extractor = CompositeExtractor::with_ocr(Arc::new(WindowsOcrEngine::new()));
+                    let extracted = extractor.extract_file(&path)?;
+                    let decision = client.classify(
+                        &path,
+                        &extracted.text,
+                        extracted.language_hint.as_deref(),
+                    )?;
+                    if cli.json {
+                        println!("{}", serde_json::to_string_pretty(&decision)?);
+                    } else {
+                        println!(
+                            "{} -> {:?} (confidence {:.2}, disposition {:?})",
+                            path.display(),
+                            decision.doc_type,
+                            decision.calibrated_confidence,
+                            decision.disposition
+                        );
+                    }
+                }
+            }
+            let _ = client.shutdown();
+        }
+        Commands::Intelligence => {
+            let status = discover_intelligence_status(None);
+            if cli.json {
+                println!("{}", serde_json::to_string_pretty(&status)?);
+            } else {
+                println!("Active Tier: {:?}", status.active_tier);
+                println!("Models Dir : {}", status.models_dir);
+                println!("OCR Langs  : {}", status.ocr_languages.len());
+                for p in &status.packs {
+                    println!(
+                        "  - {} [{}]: installed={}",
+                        p.display_name, p.tier, p.installed
+                    );
                 }
             }
         }

@@ -2,15 +2,21 @@ use std::path::PathBuf;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 
+use chrono::Utc;
 use engine::brand;
-use engine::db::{Database, IndexStats, QueueCounts, QueueStatus, SortQueueItem};
+use engine::db::{Database, IndexStats, QueueCounts, QueueStatus, SortQueueItem, UserRuleRecord};
 use engine::folders::{FolderMode, KnownFolderSuggestion, WatchedFolder, discover_known_folders};
+use engine::intelligence::{IntelligenceStatus, discover_intelligence_status};
 use engine::journal::{BatchSummary, Journal, JournalOpRecord, ReconcileReport, UndoReport};
 use engine::memory;
+use engine::rules::compile_plain_language_rule;
 use engine::safety::Win32FileOps;
 use engine::sanitiser::sanitise_component;
-use engine::traits::InferenceTier;
+use engine::traits::{CompiledRuleDraft, InferenceTier};
 use engine::watcher::{ApplyReport, FolderWatcher, ScanSummary, SortOrchestrator};
+use engine::worker_client::{
+    DEFAULT_WORKER_MEMORY_CAP_BYTES, WorkerClient, WorkerReply, resolve_worker_executable,
+};
 use serde::Serialize;
 use tauri::menu::{Menu, MenuItem};
 use tauri::tray::{MouseButton, MouseButtonState, TrayIconBuilder, TrayIconEvent};
@@ -18,6 +24,7 @@ use tauri::window::{Effect, EffectsBuilder};
 use tauri::{
     AppHandle, Emitter, Manager, RunEvent, State, WebviewUrl, WebviewWindow, WebviewWindowBuilder,
 };
+use uuid::Uuid;
 use windows::Win32::Foundation::{ERROR_CANCELLED, HWND};
 use windows::Win32::System::Com::{
     CLSCTX_ALL, COINIT_APARTMENTTHREADED, COINIT_DISABLE_OLE1DDE, CoCreateInstance, CoInitializeEx,
@@ -110,11 +117,12 @@ fn get_app_state(state: State<'_, AppState>) -> Result<AppStateDto, CommandError
     let queue_counts = state.db.queue_counts()?;
     let recent_batches = Journal::list_batches(&state.db, 25)?;
     let ws_bytes = memory::process_tree_working_set_bytes(std::process::id()).unwrap_or(0);
+    let tier = discover_intelligence_status(None).active_tier;
     Ok(AppStateDto {
         app_name: brand::APP_NAME,
         cli_name: brand::CLI_NAME,
         tagline: brand::TAGLINE,
-        tier: InferenceTier::Lite,
+        tier,
         db_path: state.db_path.clone(),
         stats,
         known_folders,
@@ -443,6 +451,102 @@ fn undo_batch(state: State<'_, AppState>, batch_id: String) -> Result<UndoReport
 }
 
 #[tauri::command]
+fn list_rules(state: State<'_, AppState>) -> Result<Vec<UserRuleRecord>, CommandErrorDto> {
+    state
+        .db
+        .list_user_rules(false)
+        .map_err(CommandErrorDto::from)
+}
+
+#[tauri::command]
+fn preview_compile_rule(plain_language: String) -> Result<CompiledRuleDraft, CommandErrorDto> {
+    compile_plain_language_rule(&plain_language).map_err(CommandErrorDto::from)
+}
+
+#[tauri::command]
+fn compile_and_add_rule(
+    state: State<'_, AppState>,
+    plain_language: String,
+    name: Option<String>,
+    priority: Option<i64>,
+) -> Result<UserRuleRecord, CommandErrorDto> {
+    let draft = compile_plain_language_rule(&plain_language).map_err(CommandErrorDto::from)?;
+    let now = Utc::now().to_rfc3339();
+    let rule_name = name
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty())
+        .unwrap_or_else(|| plain_language.trim().chars().take(42).collect());
+    let rec = UserRuleRecord {
+        id: Uuid::new_v4().to_string(),
+        name: rule_name,
+        plain_language: draft.description,
+        rule_json: draft.rule_json.to_string(),
+        enabled: true,
+        priority: priority.unwrap_or(100),
+        created_at: now.clone(),
+        updated_at: now,
+    };
+    state
+        .db
+        .insert_user_rule(&rec)
+        .map_err(CommandErrorDto::from)?;
+    Ok(rec)
+}
+
+#[tauri::command]
+fn toggle_rule(
+    state: State<'_, AppState>,
+    id: String,
+    enabled: bool,
+) -> Result<bool, CommandErrorDto> {
+    state
+        .db
+        .set_user_rule_enabled(&id, enabled)
+        .map_err(CommandErrorDto::from)
+}
+
+#[tauri::command]
+fn delete_rule(state: State<'_, AppState>, id: String) -> Result<bool, CommandErrorDto> {
+    state
+        .db
+        .delete_user_rule(&id)
+        .map_err(CommandErrorDto::from)
+}
+
+#[tauri::command]
+fn get_intelligence_status() -> IntelligenceStatus {
+    discover_intelligence_status(None)
+}
+
+#[tauri::command]
+async fn ping_worker() -> Result<WorkerReply, CommandErrorDto> {
+    tauri::async_runtime::spawn_blocking(move || {
+        let exe = resolve_worker_executable().ok_or_else(|| {
+            CommandErrorDto::internal(
+                "E_WORKER_MISSING",
+                "Worker sidecar binary not found.",
+                "Could not locate worker.exe next to the application binary.".to_string(),
+                "Build the worker binary (`cargo build -p worker`) or reinstall ClearFolio.",
+            )
+        })?;
+        let mut client = WorkerClient::spawn(&exe, DEFAULT_WORKER_MEMORY_CAP_BYTES)
+            .map_err(CommandErrorDto::from)?;
+        let reply = client.ping().map_err(CommandErrorDto::from)?;
+        let _ = client.shutdown();
+        Ok(reply)
+    })
+    .await
+    .map_err(|e| {
+        CommandErrorDto::internal(
+            "E_WORKER_TASK",
+            "Worker ping task failed.",
+            e.to_string(),
+            "Retry pinging the worker sidecar.",
+        )
+    })?
+}
+
+#[tauri::command]
 fn destroy_main_window(app: AppHandle) {
     if let Some(win) = app.get_webview_window("main") {
         let _ = win.destroy();
@@ -583,6 +687,13 @@ pub fn run() {
             get_batch_ops,
             sanitise_preview,
             undo_batch,
+            list_rules,
+            preview_compile_rule,
+            compile_and_add_rule,
+            toggle_rule,
+            delete_rule,
+            get_intelligence_status,
+            ping_worker,
             destroy_main_window
         ])
         .setup(move |app| {
