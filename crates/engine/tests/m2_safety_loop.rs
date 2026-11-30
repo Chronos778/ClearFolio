@@ -23,7 +23,7 @@ fn fast_orchestrator(db: Database) -> SortOrchestrator {
             stability_window: Duration::ZERO,
             initial_backoff: Duration::from_millis(2),
             max_step_backoff: Duration::from_millis(8),
-            max_total_lock_wait: Duration::from_millis(10),
+            max_total_lock_wait: Duration::from_secs(60),
             max_attempts: 3,
         },
     )

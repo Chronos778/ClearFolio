@@ -277,3 +277,54 @@ impl ReadinessTracker {
         }
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use std::fs::OpenOptions;
+    use std::os::windows::fs::OpenOptionsExt;
+
+    use tempfile::TempDir;
+
+    use super::*;
+
+    #[test]
+    fn exponential_backoff_progresses_over_2_minutes_before_parking() {
+        let tmp = TempDir::new().expect("tempdir");
+        let file = tmp.path().join("locked.pdf");
+        std::fs::write(&file, b"busy").expect("write");
+
+        let _lock = OpenOptions::new()
+            .read(true)
+            .write(true)
+            .share_mode(0)
+            .open(&file)
+            .expect("exclusive lock");
+
+        let mut tracker = ReadinessTracker::new(ReadinessConfig {
+            stability_window: Duration::ZERO,
+            ..ReadinessConfig::default()
+        });
+        let base = Instant::now();
+        let wall = SystemTime::now();
+
+        let expect_retry = |t: &mut ReadinessTracker, offset_s: u64| match t.check_at(
+            &file,
+            base + Duration::from_secs(offset_s),
+            wall,
+        ) {
+            ReadinessVerdict::LockedRetry { retry_in_ms, .. } => retry_in_ms,
+            other => panic!("expected LockedRetry at +{offset_s}s, got {other:?}"),
+        };
+
+        assert_eq!(expect_retry(&mut tracker, 0), 2_000);
+        assert_eq!(expect_retry(&mut tracker, 2), 4_000);
+        assert_eq!(expect_retry(&mut tracker, 6), 8_000);
+        assert_eq!(expect_retry(&mut tracker, 14), 16_000);
+        assert_eq!(expect_retry(&mut tracker, 30), 32_000);
+
+        match tracker.check_at(&file, base + Duration::from_secs(122), wall) {
+            ReadinessVerdict::ParkedLocked { attempts, .. } => assert_eq!(attempts, 6),
+            other => panic!("expected ParkedLocked after 122s, got {other:?}"),
+        }
+    }
+}
