@@ -5,14 +5,20 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use chrono::Utc;
 use engine::brand;
 use engine::db::{Database, IndexStats, QueueCounts, QueueStatus, SortQueueItem, UserRuleRecord};
+use engine::duplicates::{DuplicateReport, detect_duplicates};
 use engine::folders::{FolderMode, KnownFolderSuggestion, WatchedFolder, discover_known_folders};
 use engine::intelligence::{IntelligenceStatus, discover_intelligence_status};
 use engine::journal::{BatchSummary, Journal, JournalOpRecord, ReconcileReport, UndoReport};
+use engine::media::LocalAudioTranscriber;
 use engine::memory;
 use engine::rules::compile_plain_language_rule;
 use engine::safety::Win32FileOps;
 use engine::sanitiser::sanitise_component;
-use engine::traits::{CompiledRuleDraft, InferenceTier};
+use engine::search::{
+    HybridSearchHit, LocalFeatureEmbedder, backfill_stale_embeddings,
+    hybrid_search as run_hybrid_search,
+};
+use engine::traits::{CompiledRuleDraft, InferenceTier, Transcriber, Transcript};
 use engine::watcher::{ApplyReport, FolderWatcher, ScanSummary, SortOrchestrator};
 use engine::worker_client::{
     DEFAULT_WORKER_MEMORY_CAP_BYTES, WorkerClient, WorkerReply, resolve_worker_executable,
@@ -519,6 +525,39 @@ fn get_intelligence_status() -> IntelligenceStatus {
 }
 
 #[tauri::command]
+fn hybrid_search(
+    state: State<'_, AppState>,
+    query: String,
+    limit: Option<usize>,
+) -> Result<Vec<HybridSearchHit>, CommandErrorDto> {
+    let embedder = LocalFeatureEmbedder::new();
+    run_hybrid_search(&state.db, &query, limit.unwrap_or(25), &embedder)
+        .map_err(CommandErrorDto::from)
+}
+
+#[tauri::command]
+fn reindex_embeddings(state: State<'_, AppState>) -> Result<usize, CommandErrorDto> {
+    let embedder = LocalFeatureEmbedder::new();
+    backfill_stale_embeddings(&state.db, &embedder).map_err(CommandErrorDto::from)
+}
+
+#[tauri::command]
+fn find_duplicates(
+    state: State<'_, AppState>,
+    threshold: Option<f32>,
+) -> Result<DuplicateReport, CommandErrorDto> {
+    detect_duplicates(&state.db, threshold.unwrap_or(0.94)).map_err(CommandErrorDto::from)
+}
+
+#[tauri::command]
+fn transcribe_audio(path: String) -> Result<Transcript, CommandErrorDto> {
+    let transcriber = LocalAudioTranscriber::new();
+    transcriber
+        .transcribe(&PathBuf::from(path))
+        .map_err(CommandErrorDto::from)
+}
+
+#[tauri::command]
 async fn ping_worker() -> Result<WorkerReply, CommandErrorDto> {
     tauri::async_runtime::spawn_blocking(move || {
         let exe = resolve_worker_executable().ok_or_else(|| {
@@ -694,6 +733,10 @@ pub fn run() {
             delete_rule,
             get_intelligence_status,
             ping_worker,
+            hybrid_search,
+            reindex_embeddings,
+            find_duplicates,
+            transcribe_audio,
             destroy_main_window
         ])
         .setup(move |app| {

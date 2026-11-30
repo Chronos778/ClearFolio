@@ -1158,6 +1158,117 @@ impl Database {
             rows.collect::<Result<Vec<_>, _>>()
         })
     }
+
+    pub fn get_indexed_file_with_text(
+        &self,
+        file_id: i64,
+    ) -> EngineResult<Option<(IndexedFileRow, String)>> {
+        self.with_conn("getting indexed file by id", |conn| {
+            conn.query_row(
+                "SELECT f.id, f.path, f.file_name, f.extension, f.size_bytes, f.mtime_ns,
+                        f.blake3, f.doc_type, f.indexed_at, COALESCE(fts.extracted_text, '')
+                 FROM files f
+                 LEFT JOIN files_fts fts ON fts.file_id = f.id
+                 WHERE f.id = ?1",
+                params![file_id],
+                |r| {
+                    Ok((
+                        IndexedFileRow {
+                            id: r.get(0)?,
+                            path: r.get(1)?,
+                            file_name: r.get(2)?,
+                            extension: r.get(3)?,
+                            size_bytes: r.get::<_, i64>(4)? as u64,
+                            mtime_ns: r.get(5)?,
+                            blake3: r.get(6)?,
+                            doc_type: r.get(7)?,
+                            indexed_at: r.get(8)?,
+                        },
+                        r.get(9)?,
+                    ))
+                },
+            )
+            .optional()
+        })
+    }
+
+    pub fn find_exact_duplicate_groups(
+        &self,
+    ) -> EngineResult<Vec<crate::duplicates::ExactDuplicateGroup>> {
+        self.with_conn("finding exact duplicate groups", |conn| {
+            let mut hash_stmt = conn.prepare(
+                "SELECT blake3, MAX(size_bytes)
+                 FROM files
+                 GROUP BY blake3
+                 HAVING COUNT(*) > 1
+                 ORDER BY MAX(size_bytes) DESC",
+            )?;
+            let hashes: Vec<(String, u64)> = hash_stmt
+                .query_map([], |r| Ok((r.get(0)?, r.get::<_, i64>(1)? as u64)))?
+                .collect::<Result<Vec<_>, _>>()?;
+
+            let mut groups = Vec::with_capacity(hashes.len());
+            for (blake3, size_bytes) in hashes {
+                let mut file_stmt = conn.prepare(
+                    "SELECT id, path, file_name, extension, size_bytes, mtime_ns, blake3, doc_type, indexed_at
+                     FROM files WHERE blake3 = ?1 ORDER BY path ASC",
+                )?;
+                let files: Vec<IndexedFileRow> = file_stmt
+                    .query_map(params![&blake3], |r| {
+                        Ok(IndexedFileRow {
+                            id: r.get(0)?,
+                            path: r.get(1)?,
+                            file_name: r.get(2)?,
+                            extension: r.get(3)?,
+                            size_bytes: r.get::<_, i64>(4)? as u64,
+                            mtime_ns: r.get(5)?,
+                            blake3: r.get(6)?,
+                            doc_type: r.get(7)?,
+                            indexed_at: r.get(8)?,
+                        })
+                    })?
+                    .collect::<Result<Vec<_>, _>>()?;
+                if files.len() > 1 {
+                    groups.push(crate::duplicates::ExactDuplicateGroup {
+                        blake3,
+                        size_bytes,
+                        files,
+                    });
+                }
+            }
+            Ok(groups)
+        })
+    }
+
+    pub fn list_embeddings_for_model(
+        &self,
+        model_id: &str,
+        modality: Modality,
+    ) -> EngineResult<Vec<(i64, Vec<u8>)>> {
+        self.with_conn("listing embeddings for model", |conn| {
+            let mut stmt = conn.prepare(
+                "SELECT file_id, norm_vec FROM embeddings WHERE model_id = ?1 AND modality = ?2",
+            )?;
+            let rows = stmt.query_map(params![model_id, modality.as_str()], |r| {
+                Ok((r.get(0)?, r.get(1)?))
+            })?;
+            rows.collect::<Result<Vec<_>, _>>()
+        })
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct IndexedFileRow {
+    pub id: i64,
+    pub path: String,
+    pub file_name: String,
+    pub extension: String,
+    pub size_bytes: u64,
+    pub mtime_ns: i64,
+    pub blake3: String,
+    pub doc_type: String,
+    pub indexed_at: String,
 }
 
 #[cfg(test)]

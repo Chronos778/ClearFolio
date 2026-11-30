@@ -29,6 +29,7 @@ use crate::readiness::{ReadinessConfig, ReadinessTracker, ReadinessVerdict};
 use crate::rules::{evaluate_user_rules, render_rule_template};
 use crate::safety::{Win32FileOps, query_ntfs_file_id};
 use crate::sanitiser::sanitise_component;
+use crate::search::{LocalFeatureEmbedder, index_file_embeddings};
 use crate::traits::FileOps;
 
 pub const LARGE_BATCH_CONFIRM_THRESHOLD: usize = 50;
@@ -407,7 +408,7 @@ impl SortOrchestrator {
                         .unwrap_or_default()
                         .to_string();
 
-                    let _ = self.db.upsert_file(&IndexedFileInput {
+                    let file_id = self.db.upsert_file(&IndexedFileInput {
                         volume_serial: ntfs.map(|n| n.volume_serial),
                         file_id_high: ntfs.map(|n| n.file_id_high),
                         file_id_low: ntfs.map(|n| n.file_id_low),
@@ -421,6 +422,11 @@ impl SortOrchestrator {
                         extracted_text: extracted.text.clone(),
                         metadata_json: extracted.metadata.to_string(),
                     })?;
+
+                    if let Ok(Some((row, _))) = self.db.get_indexed_file_with_text(file_id) {
+                        let embedder = LocalFeatureEmbedder::new();
+                        let _ = index_file_embeddings(&self.db, &row, &extracted.text, &embedder);
+                    }
 
                     let now = Utc::now().to_rfc3339();
                     let queue_id = Uuid::new_v4().to_string();

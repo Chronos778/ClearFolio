@@ -7,17 +7,21 @@ use chrono::Utc;
 use clap::{Parser, Subcommand};
 use engine::brand;
 use engine::db::{Database, QueueStatus, UserRuleRecord};
+use engine::duplicates::detect_duplicates;
 use engine::extractors::CompositeExtractor;
 use engine::folders::{FolderMode, discover_known_folders};
 use engine::intelligence::{
     StructuredFallbackLlm, classify_with_ensemble, discover_intelligence_status,
 };
 use engine::journal::Journal;
+use engine::media::LocalAudioTranscriber;
 use engine::naming::{NamingConfig, build_target_filename};
 use engine::ocr::WindowsOcrEngine;
 use engine::rules::{compile_plain_language_rule, evaluate_user_rules, render_rule_template};
 use engine::safety::Win32FileOps;
 use engine::sanitiser::sanitise_component;
+use engine::search::{LocalFeatureEmbedder, backfill_stale_embeddings, hybrid_search};
+use engine::traits::Transcriber;
 use engine::watcher::{FolderWatcher, SortOrchestrator};
 use engine::worker_client::{
     DEFAULT_WORKER_MEMORY_CAP_BYTES, WorkerClient, resolve_worker_executable,
@@ -92,6 +96,21 @@ enum Commands {
     },
     /// Show active Intelligence Tier (Lite vs Full), OCR packs, and local model status
     Intelligence,
+    /// Run hybrid FTS5 + vector semantic search across indexed files
+    Search {
+        query: String,
+        #[arg(long, default_value_t = 20)]
+        limit: usize,
+    },
+    /// Backfill local vector embeddings for any stale indexed files
+    IndexEmbeddings,
+    /// Find exact BLAKE3 and near-duplicate files
+    Duplicates {
+        #[arg(long, default_value_t = 0.94)]
+        threshold: f32,
+    },
+    /// Transcribe an audio/recording file locally
+    Transcribe { path: PathBuf },
 }
 
 #[derive(Debug, Subcommand)]
@@ -748,6 +767,83 @@ fn main() -> Result<()> {
                         "  - {} [{}]: installed={}",
                         p.display_name, p.tier, p.installed
                     );
+                }
+            }
+        }
+        Commands::Search { query, limit } => {
+            let db = Database::open(&db_path)?;
+            let embedder = LocalFeatureEmbedder::new();
+            let hits = hybrid_search(&db, &query, limit, &embedder)?;
+            if cli.json {
+                println!("{}", serde_json::to_string_pretty(&hits)?);
+            } else if hits.is_empty() {
+                println!("No matches found for '{query}'.");
+            } else {
+                for h in hits {
+                    println!(
+                        "[{:.3}] {} ({}) [{}] -> {}",
+                        h.score,
+                        h.file_name,
+                        h.doc_type,
+                        h.matched_modalities.join("+"),
+                        h.path
+                    );
+                }
+            }
+        }
+        Commands::IndexEmbeddings => {
+            let db = Database::open(&db_path)?;
+            let embedder = LocalFeatureEmbedder::new();
+            let updated = backfill_stale_embeddings(&db, &embedder)?;
+            if cli.json {
+                println!(
+                    "{}",
+                    serde_json::to_string_pretty(&serde_json::json!({ "updated": updated }))?
+                );
+            } else {
+                println!("Indexed embeddings for {updated} file(s).");
+            }
+        }
+        Commands::Duplicates { threshold } => {
+            let db = Database::open(&db_path)?;
+            let report = detect_duplicates(&db, threshold)?;
+            if cli.json {
+                println!("{}", serde_json::to_string_pretty(&report)?);
+            } else {
+                println!(
+                    "Exact duplicate groups: {}, near-duplicate pairs: {}",
+                    report.exact_groups.len(),
+                    report.near_pairs.len()
+                );
+                for g in &report.exact_groups {
+                    println!(
+                        "  [exact {} bytes, blake3={}]",
+                        g.size_bytes,
+                        &g.blake3[..12]
+                    );
+                    for f in &g.files {
+                        println!("    - {}", f.path);
+                    }
+                }
+                for p in &report.near_pairs {
+                    println!(
+                        "  [near {:.1}%] {} <-> {}",
+                        p.similarity * 100.0,
+                        p.file_a.path,
+                        p.file_b.path
+                    );
+                }
+            }
+        }
+        Commands::Transcribe { path } => {
+            let transcriber = LocalAudioTranscriber::new();
+            let transcript = transcriber.transcribe(&path)?;
+            if cli.json {
+                println!("{}", serde_json::to_string_pretty(&transcript)?);
+            } else {
+                println!("{}", transcript.full_text);
+                for seg in &transcript.segments {
+                    println!("  [{}-{} ms] {}", seg.start_ms, seg.end_ms, seg.text);
                 }
             }
         }

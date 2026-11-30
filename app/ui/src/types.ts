@@ -1,5 +1,5 @@
 export type ThemeMode = "auto" | "light" | "dark";
-export type NavTab = "review" | "not_sure" | "folders" | "rules" | "blocked" | "history" | "overview";
+export type NavTab = "review" | "not_sure" | "folders" | "rules" | "search" | "blocked" | "history" | "overview";
 export type FolderMode = "off" | "suggest" | "auto";
 export type QueueStatus =
   | "pending_review"
@@ -249,6 +249,48 @@ export interface WorkerReply {
   pid: number;
   message: string;
   payload: unknown;
+}
+
+export interface HybridSearchHit {
+  fileId: number;
+  path: string;
+  fileName: string;
+  docType: string;
+  score: number;
+  ftsRank: number | null;
+  vectorScore: number | null;
+  snippet: string;
+  matchedModalities: string[];
+}
+
+export interface IndexedFileRow {
+  id: number;
+  path: string;
+  fileName: string;
+  extension: string;
+  sizeBytes: number;
+  mtimeNs: number;
+  blake3: string;
+  docType: string;
+  indexedAt: string;
+}
+
+export interface ExactDuplicateGroup {
+  blake3: string;
+  sizeBytes: number;
+  files: IndexedFileRow[];
+}
+
+export interface NearDuplicatePair {
+  fileA: IndexedFileRow;
+  fileB: IndexedFileRow;
+  similarity: number;
+  modality: string;
+}
+
+export interface DuplicateReport {
+  exactGroups: ExactDuplicateGroup[];
+  nearPairs: NearDuplicatePair[];
 }
 
 export function parseDecision(raw: string | null): ClassificationDecision | null {

@@ -16,6 +16,7 @@ import {
   Monitor,
   Moon,
   RefreshCw,
+  Search,
   ShieldAlert,
   Sparkles,
   Sun,
@@ -24,13 +25,16 @@ import { BRAND } from "./brand";
 import { FolderSetupTab } from "./components/FolderSetupTab";
 import { BlockedTab, NotSureTab, ReviewTab } from "./components/QueueTabs";
 import { RulesTab } from "./components/RulesTab";
+import { SearchTab } from "./components/SearchTab";
 import {
   parseError,
   type ActionableError,
   type AppStateDto,
   type ApplyReport,
   type CompiledRuleDraft,
+  type DuplicateReport,
   type FolderMode,
+  type HybridSearchHit,
   type IntelligenceStatus,
   type JournalOpRecord,
   type NavTab,
@@ -448,12 +452,55 @@ export default function App() {
     }
   };
 
+  const handleHybridSearch = async (query: string): Promise<HybridSearchHit[]> => {
+    setBusy(true);
+    setError(null);
+    try {
+      return await invoke<HybridSearchHit[]>("hybrid_search", { query, limit: 25 });
+    } catch (e) {
+      setError(parseError(e));
+      return [];
+    } finally {
+      setBusy(false);
+    }
+  };
+
+  const handleReindexEmbeddings = async (): Promise<number | null> => {
+    setBusy(true);
+    setError(null);
+    try {
+      const updated = await invoke<number>("reindex_embeddings");
+      setNotice(`Indexed embeddings for ${updated} file(s).`);
+      await loadAll();
+      return updated;
+    } catch (e) {
+      setError(parseError(e));
+      return null;
+    } finally {
+      setBusy(false);
+    }
+  };
+
+  const handleFindDuplicates = async (): Promise<DuplicateReport | null> => {
+    setBusy(true);
+    setError(null);
+    try {
+      return await invoke<DuplicateReport>("find_duplicates", { threshold: 0.94 });
+    } catch (e) {
+      setError(parseError(e));
+      return null;
+    } finally {
+      setBusy(false);
+    }
+  };
+
   const blockedCount = blockedItems.length;
   const navItems: Array<{ id: NavTab; label: string; icon: typeof Activity; badge?: number }> = [
     { id: "review", label: "Review Queue", icon: Inbox, badge: reviewItems.length },
     { id: "not_sure", label: "Not Sure Inbox", icon: HelpCircle, badge: notSureItems.length },
     { id: "folders", label: "Folders & Setup", icon: FolderCog, badge: state?.watchedFolders.length },
     { id: "rules", label: "Rules & AI", icon: Sparkles, badge: rules.length },
+    { id: "search", label: "Search & Duplicates", icon: Search },
     { id: "blocked", label: "Skipped & Locked", icon: ShieldAlert, badge: blockedCount },
     { id: "history", label: "History & Undo", icon: History },
     { id: "overview", label: "Engine & Safety", icon: Activity },
@@ -688,6 +735,15 @@ export default function App() {
                 onToggleRule={handleToggleRule}
                 onDeleteRule={handleDeleteRule}
                 onPingWorker={handlePingWorker}
+              />
+            )}
+
+            {tab === "search" && (
+              <SearchTab
+                busy={busy}
+                onSearch={handleHybridSearch}
+                onReindex={handleReindexEmbeddings}
+                onFindDuplicates={handleFindDuplicates}
               />
             )}
 
