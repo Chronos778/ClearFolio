@@ -37,6 +37,11 @@ enum XtaskCmd {
     CheckPrivacy,
     /// Verify brand.toml stays in sync across tauri.conf.json, cli/Cargo.toml, and UI
     CheckBrand,
+    /// Stage a self-contained portable release directory (ClearFolio.exe, worker.exe, clearfolio.exe, pdfium.dll)
+    StageRelease {
+        #[arg(long, default_value = "win-x64")]
+        arch: String,
+    },
 }
 
 const PDFIUM_RELEASE_TAG: &str = "chromium/8179";
@@ -291,7 +296,52 @@ fn main() -> Result<()> {
         XtaskCmd::CheckBrand => {
             check_brand(&root)?;
         }
+        XtaskCmd::StageRelease { arch } => {
+            stage_release(&root, &arch)?;
+        }
     }
 
+    Ok(())
+}
+
+fn stage_release(root: &Path, arch: &str) -> Result<()> {
+    let release_dir = root.join("target/release");
+    let out_dir = root.join("dist").join(format!("ClearFolio-{arch}"));
+    if out_dir.exists() {
+        fs::remove_dir_all(&out_dir)?;
+    }
+    fs::create_dir_all(&out_dir)?;
+
+    let app_exe = release_dir.join("app.exe");
+    let worker_exe = release_dir.join("worker.exe");
+    let cli_exe = release_dir.join("clearfolio.exe");
+    let pdfium_dll = root
+        .join("third_party/pdfium")
+        .join(arch)
+        .join("bin/pdfium.dll");
+
+    for (src, dest_name) in [
+        (&app_exe, "ClearFolio.exe"),
+        (&worker_exe, "worker.exe"),
+        (&cli_exe, "clearfolio.exe"),
+        (&pdfium_dll, "pdfium.dll"),
+    ] {
+        if !src.is_file() {
+            bail!(
+                "missing release artifact {}; build with `cargo build --release -p app -p worker -p cli` and `cargo xtask fetch-pdfium --arch {arch}` first",
+                src.display()
+            );
+        }
+        fs::copy(src, out_dir.join(dest_name))?;
+    }
+
+    for doc in ["README.md", "THIRD_PARTY_LICENSES.md"] {
+        let p = root.join(doc);
+        if p.is_file() {
+            fs::copy(p, out_dir.join(doc))?;
+        }
+    }
+
+    println!("[release] Staged portable bundle at {}", out_dir.display());
     Ok(())
 }

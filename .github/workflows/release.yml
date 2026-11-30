@@ -1,0 +1,59 @@
+name: Release
+
+on:
+  push:
+    tags:
+      - "v*"
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+jobs:
+  windows-x64:
+    name: Build Windows x64 Installers & Portable Bundle
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: "24"
+          cache: npm
+          cache-dependency-path: app/ui/package-lock.json
+
+      - name: Build UI
+        working-directory: app/ui
+        run: |
+          npm ci
+          npm run build
+
+      - uses: dtolnay/rust-toolchain@stable
+
+      - uses: Swatinem/rust-cache@v2
+
+      - name: Fetch pinned PDFium x64 binary
+        run: cargo xtask fetch-pdfium --arch win-x64
+
+      - name: Build release binaries (app, worker, cli)
+        run: cargo build --release -p app -p worker -p cli
+
+      - name: Stage portable bundle
+        shell: pwsh
+        run: |
+          cargo run --release -p xtask -- stage-release --arch win-x64
+          Compress-Archive -Path dist/ClearFolio-win-x64/* -DestinationPath dist/ClearFolio-win-x64-portable.zip -Force
+
+      - name: Build Tauri Windows installers (.msi + .exe)
+        uses: tauri-apps/tauri-action@v0
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        with:
+          projectPath: app
+          args: --bundles msi,nsis
+
+      - name: Upload portable zip to Release
+        if: startsWith(github.ref, 'refs/tags/')
+        uses: softprops/action-gh-release@v2
+        with:
+          files: dist/ClearFolio-win-x64-portable.zip

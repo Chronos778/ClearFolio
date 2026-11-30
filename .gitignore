@@ -7,6 +7,7 @@
 app/ui/node_modules/
 app/ui/dist/
 app/src-tauri/gen/
+dist/
 
 # Local test artifacts & databases
 *.db

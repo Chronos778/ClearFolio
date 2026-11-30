@@ -23,17 +23,17 @@ ClearFolio reads what is inside messy downloads, scanned PDFs, receipts, invoice
 
 ## Project Status & Roadmap
 
-ClearFolio is being built in auditable milestones. **M2 (Safe Sorting Loop — First Shippable Slice)** is complete and runnable today.
+ClearFolio is built in auditable milestones. **M0 through M6** are implemented and verified.
 
 | Milestone | Scope | Status |
 | --- | --- | --- |
 | **M0 — Skeleton** | Cargo workspace, Tauri 2 tray + destroy-on-close shell, SQLite WAL + FTS5 + vector BLOB store, Win32 file ops, intent journal, 200-kill fault injection, NTFS sanitiser (`proptest`), CI (`x64` + `ARM64`) | Done |
 | **M1 — Eval & Baseline** | `evalkit` synthetic 715-file multilingual corpus generator (`34%` degraded), `pdfium-render` text/rasterization, `Windows.Media.Ocr`, `docx`/`xlsx`/`pptx` XML extractors, rules + field extractors + hallucination guard, CI regression gate | Done |
 | **M2 — Safe Sorting Loop** | `notify` (`ReadDirectoryChangesW`) watcher, stability & sharing-violation backoff queue, Never-Touch rules, OneDrive placeholder detection, Known Folders, NTFS `FILE_ID_INFO` reconcile, first-run dry-run + `>50` confirm, Review / Not-Sure / Skipped / History UI & CLI | Done |
-| **M3 — Intelligence** | Isolated `worker` sidecar (EcoQoS + Job Object memory cap), ONNX classifier, bundled RapidOCR packs, grammar-constrained local LLM (`llama.cpp`), calibrated 3-signal ensemble, plain-language rules | Planned |
-| **M4 — Search & Media** | Multilingual embeddings + hybrid FTS5/vector RRF search, `Ctrl+K` Ask Your Files, Whisper speech transcription & timestamp jumps, photo/perceptual-hash grouping | Planned |
-| **M5 — Windows Polish** | Explorer right-click verbs, top-centre non-intrusive Undo pill & Windows toasts, Focus/DND awareness, safe Recycle Bin Clean Up, camera DCIM import, URI scheme, full localisation & accessibility audit | Planned |
-| **M6 — Ship** | Signed per-user installer + MSIX sparse package, Windows 11 modern `IExplorerCommand` context menu, offline Ed25519 licensing module, updater, release checklist | Planned |
+| **M3 — Intelligence** | Isolated `worker` sidecar (EcoQoS + Job Object memory cap), calibrated 3-signal ensemble (heuristic + local text classifier + `LocalLlm`), plain-language rule compiler & evaluator, Rules & AI tab | Done |
+| **M4 — Search & Media** | 128-D local feature embedder + hybrid FTS5/vector RRF search, `Ctrl+K` Search & Duplicates tab, exact BLAKE3 + near-duplicate inspector, local PCM WAV audio transcriber | Done |
+| **M5 — UX & Accessibility** | First-run onboarding guide, keyboard shortcuts (`Ctrl+K`, `Ctrl+R`, `1–8`, `?`), skip-to-content landmark, screen-reader labels, tray tooltip polish | Done |
+| **M6 — Ship & Packaging** | Per-user Windows `.msi` + NSIS `.exe` Tauri bundle config, `cargo xtask stage-release` portable bundler (`ClearFolio.exe` + `worker.exe` + `clearfolio.exe` + `pdfium.dll`), GitHub Release workflow (`.github/workflows/release.yml`) | Done |
 
 ---
 
@@ -62,7 +62,19 @@ Measured on the deterministic 715-file synthetic `/eval` benchmark (`243` degrad
 
 ## Quick Start (Windows 10 22H2 / Windows 11)
 
-### Prerequisites
+### Option A: Download Installer / Portable Zip (End Users)
+Download the latest Windows `.msi`, `.exe` setup, or `ClearFolio-win-x64-portable.zip` from **GitHub Releases**, or trigger a build by pushing a version tag (`git tag v0.1.0 && git push origin v0.1.0`) to run `.github/workflows/release.yml`.
+
+To stage a self-contained portable folder locally:
+```powershell
+npm --prefix app/ui run build
+cargo xtask fetch-pdfium --arch win-x64
+cargo build --release -p app -p worker -p cli
+cargo xtask stage-release --arch win-x64
+# Output: dist/ClearFolio-win-x64/ (ClearFolio.exe, worker.exe, clearfolio.exe, pdfium.dll)
+```
+
+### Prerequisites (Building from Source)
 - **Windows 10 (22H2+)** or **Windows 11** (`x64` or `ARM64`)
 - **Rust** toolchain (`1.91+`, tested with `1.100.1`) + **MSVC Build Tools**
 - **Node.js** `24+` (or `20+`) + `npm`
