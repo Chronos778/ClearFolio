@@ -64,7 +64,7 @@ jobs:
         run: cargo xtask check-brand
 
       - name: Eval baseline gate
-        run: cargo run --release -p xtask -- eval
+        run: cargo run -p xtask -- eval
 
       - uses: taiki-e/install-action@cargo-deny
 
@@ -73,6 +73,7 @@ jobs:
 
   arm64:
     name: Windows ARM64 cross-build
+    if: github.event_name == 'pull_request' || startsWith(github.ref, 'refs/tags/')
     runs-on: windows-latest
     steps:
       - uses: actions/checkout@v4
