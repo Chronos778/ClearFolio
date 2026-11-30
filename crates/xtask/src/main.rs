@@ -320,10 +320,10 @@ fn stage_release(root: &Path, arch: &str) -> Result<()> {
         .join(arch)
         .join("bin/pdfium.dll");
 
-    for (src, dest_name) in [
+    for (src, dest_rel) in [
         (&app_exe, "ClearFolio.exe"),
         (&worker_exe, "worker.exe"),
-        (&cli_exe, "clearfolio.exe"),
+        (&cli_exe, "cli/clearfolio.exe"),
         (&pdfium_dll, "pdfium.dll"),
     ] {
         if !src.is_file() {
@@ -332,7 +332,11 @@ fn stage_release(root: &Path, arch: &str) -> Result<()> {
                 src.display()
             );
         }
-        fs::copy(src, out_dir.join(dest_name))?;
+        let dest = out_dir.join(dest_rel);
+        if let Some(parent) = dest.parent() {
+            fs::create_dir_all(parent)?;
+        }
+        fs::copy(src, dest)?;
     }
 
     for doc in ["README.md", "THIRD_PARTY_LICENSES.md"] {
