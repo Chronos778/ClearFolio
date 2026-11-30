@@ -291,6 +291,8 @@ impl Journal {
 
             observer(BatchCheckpoint::AfterFilesystemOpBeforeCommit(op.seq));
             Self::set_op_status(db, &op.id, "Completed", None)?;
+            let dst_name = dst.file_name().and_then(|s| s.to_str()).unwrap_or_default();
+            let _ = db.update_file_path_by_path(&op.source_path, &op.dest_path, dst_name);
             observer(BatchCheckpoint::AfterOpCompleted(op.seq));
         }
 
@@ -532,6 +534,8 @@ impl Journal {
             match undo_res {
                 Ok(()) => {
                     Self::set_op_status(db, &op.id, "Undone", None)?;
+                    let src_name = src.file_name().and_then(|s| s.to_str()).unwrap_or_default();
+                    let _ = db.update_file_path_by_path(&op.dest_path, &op.source_path, src_name);
                     report.reverted += 1;
                 }
                 Err(e) => {
@@ -540,6 +544,10 @@ impl Journal {
                     return Err(e);
                 }
             }
+        }
+
+        if report.reverted > 0 {
+            let _ = db.mark_queue_reverted_by_batch(batch_id);
         }
 
         Self::refresh_batch_status(db, batch_id)?;

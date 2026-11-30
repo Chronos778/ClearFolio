@@ -10,10 +10,12 @@ use windows::Win32::Foundation::{
 use windows::Win32::Storage::FileSystem::{
     BY_HANDLE_FILE_INFORMATION, CREATE_ALWAYS, CREATE_NEW, CreateFileW, DeleteFileW,
     FILE_ATTRIBUTE_NORMAL, FILE_FLAG_BACKUP_SEMANTICS, FILE_GENERIC_READ, FILE_GENERIC_WRITE,
-    FILE_SHARE_DELETE, FILE_SHARE_MODE, FILE_SHARE_READ, FILE_SHARE_WRITE, FILE_WRITE_ATTRIBUTES,
-    FindClose, FindFirstStreamW, FindNextStreamW, FindStreamInfoStandard, FlushFileBuffers,
-    GetFileInformationByHandle, GetFileTime, GetVolumeNameForVolumeMountPointW, GetVolumePathNameW,
-    MOVEFILE_WRITE_THROUGH, MoveFileExW, OPEN_EXISTING, SetFileTime, WIN32_FIND_STREAM_DATA,
+    FILE_ID_INFO, FILE_SHARE_DELETE, FILE_SHARE_MODE, FILE_SHARE_READ, FILE_SHARE_WRITE,
+    FILE_WRITE_ATTRIBUTES, FileIdInfo, FindClose, FindFirstStreamW, FindNextStreamW,
+    FindStreamInfoStandard, FlushFileBuffers, GetFileInformationByHandle,
+    GetFileInformationByHandleEx, GetFileTime, GetVolumeNameForVolumeMountPointW,
+    GetVolumePathNameW, MOVEFILE_WRITE_THROUGH, MoveFileExW, OPEN_EXISTING, SetFileTime,
+    WIN32_FIND_STREAM_DATA,
 };
 use windows::Win32::System::Com::CoTaskMemFree;
 use windows::Win32::UI::Shell::{FOLDERID_LocalAppData, KNOWN_FOLDER_FLAG, SHGetKnownFolderPath};
@@ -45,24 +47,24 @@ pub fn known_local_app_data() -> EngineResult<PathBuf> {
     }
 }
 
-fn to_wide_null(s: &OsStr) -> Vec<u16> {
+pub(crate) fn to_wide_null(s: &OsStr) -> Vec<u16> {
     s.encode_wide().chain(std::iter::once(0)).collect()
 }
 
-fn to_win32_path_wide(path: &Path) -> EngineResult<(PathBuf, Vec<u16>)> {
+pub(crate) fn to_win32_path_wide(path: &Path) -> EngineResult<(PathBuf, Vec<u16>)> {
     let ext = to_extended_length_path(path)?;
     let wide = to_wide_null(ext.as_os_str());
     Ok((ext, wide))
 }
 
-fn filetime_to_ns(ft: FILETIME) -> i64 {
+pub(crate) fn filetime_to_ns(ft: FILETIME) -> i64 {
     let ticks = ((ft.dwHighDateTime as u64) << 32) | (ft.dwLowDateTime as u64);
     // Windows FILETIME epoch is 1601-01-01; 1 tick = 100 ns. Store signed 100ns*100 safely relative to Unix epoch.
     const WINDOWS_TO_UNIX_EPOCH_100NS: i128 = 116_444_736_000_000_000;
     ((ticks as i128 - WINDOWS_TO_UNIX_EPOCH_100NS) * 100) as i64
 }
 
-struct OwnedHandle(HANDLE);
+pub(crate) struct OwnedHandle(pub(crate) HANDLE);
 
 impl Drop for OwnedHandle {
     fn drop(&mut self) {
@@ -74,7 +76,7 @@ impl Drop for OwnedHandle {
     }
 }
 
-fn open_handle_read_attrs(wide: &[u16]) -> EngineResult<OwnedHandle> {
+pub(crate) fn open_handle_read_attrs(wide: &[u16]) -> EngineResult<OwnedHandle> {
     let handle = unsafe {
         CreateFileW(
             PCWSTR(wide.as_ptr()),
@@ -592,6 +594,48 @@ impl FileOps for Win32FileOps {
         let _ = std::io::sink().write_all(&[]);
         Ok(streams)
     }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct NtfsFileId {
+    pub volume_serial: u64,
+    pub file_id_high: u64,
+    pub file_id_low: u64,
+}
+
+/// Queries the 128-bit NTFS/ReFS file identifier (falling back to 64-bit file index on older filesystems).
+pub fn query_ntfs_file_id(path: &Path) -> EngineResult<NtfsFileId> {
+    let (_, wide) = to_win32_path_wide(path)?;
+    let handle = open_handle_read_attrs(&wide)?;
+
+    let mut id_info = FILE_ID_INFO::default();
+    let res = unsafe {
+        GetFileInformationByHandleEx(
+            handle.0,
+            FileIdInfo,
+            (&raw mut id_info).cast(),
+            std::mem::size_of::<FILE_ID_INFO>() as u32,
+        )
+    };
+    if res.is_ok() {
+        let id128 = u128::from_le_bytes(id_info.FileId.Identifier);
+        return Ok(NtfsFileId {
+            volume_serial: id_info.VolumeSerialNumber,
+            file_id_high: (id128 >> 64) as u64,
+            file_id_low: id128 as u64,
+        });
+    }
+
+    let mut basic = BY_HANDLE_FILE_INFORMATION::default();
+    unsafe { GetFileInformationByHandle(handle.0, &mut basic) }.map_err(|e| EngineError::Io {
+        context: format!("querying Win32 file ID on {}", path.display()),
+        source: std::io::Error::from_raw_os_error(e.code().0),
+    })?;
+    Ok(NtfsFileId {
+        volume_serial: u64::from(basic.dwVolumeSerialNumber),
+        file_id_high: 0,
+        file_id_low: ((basic.nFileIndexHigh as u64) << 32) | (basic.nFileIndexLow as u64),
+    })
 }
 
 #[cfg(test)]

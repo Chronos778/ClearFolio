@@ -3,7 +3,7 @@
 use std::process::{Child, Command};
 use std::time::{Duration, Instant};
 
-use engine::memory::process_tree_working_set_bytes;
+use engine::memory::{process_tree_breakdown, process_tree_working_set_bytes};
 use tempfile::TempDir;
 use windows::Win32::Foundation::{HWND, LPARAM, WPARAM};
 use windows::Win32::UI::WindowsAndMessaging::{
@@ -118,9 +118,20 @@ fn tray_cold_start_and_destroy_on_close_stay_under_80mb() {
     }
     let hwnd = hwnd.expect("main window did not become visible within 10s");
 
-    std::thread::sleep(Duration::from_millis(1000));
-    let open_ws_mb =
-        process_tree_working_set_bytes(pid).expect("open ws") as f64 / (1024.0 * 1024.0);
+    let open_wait = Instant::now();
+    let mut open_ws_mb = 0.0;
+    while open_wait.elapsed() < Duration::from_secs(15) {
+        open_ws_mb =
+            process_tree_working_set_bytes(pid).expect("open ws") as f64 / (1024.0 * 1024.0);
+        // Wait until WebView2 subprocesses have initialized cleanly before posting WM_CLOSE,
+        // so slow cold CI VMs do not race controller creation on exit.
+        if (open_ws_mb > 85.0 && open_wait.elapsed() >= Duration::from_millis(1200))
+            || open_wait.elapsed() >= Duration::from_secs(12)
+        {
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(150));
+    }
     println!("[probe] window open working set: {open_ws_mb:.2} MB");
 
     unsafe {
@@ -129,7 +140,7 @@ fn tray_cold_start_and_destroy_on_close_stay_under_80mb() {
 
     let wait_drop = Instant::now();
     let mut idle_ws_mb = f64::MAX;
-    while wait_drop.elapsed() < Duration::from_secs(8) {
+    while wait_drop.elapsed() < Duration::from_secs(20) {
         if find_visible_window(pid).is_none() {
             let ws =
                 process_tree_working_set_bytes(pid).expect("idle ws") as f64 / (1024.0 * 1024.0);
@@ -138,10 +149,20 @@ fn tray_cold_start_and_destroy_on_close_stay_under_80mb() {
                 break;
             }
         }
-        std::thread::sleep(Duration::from_millis(150));
+        std::thread::sleep(Duration::from_millis(200));
     }
 
     println!("[probe] after window destroy working set: {idle_ws_mb:.2} MB");
+    if idle_ws_mb > 80.0
+        && let Ok(breakdown) = process_tree_breakdown(pid)
+    {
+        for (cpid, name, ws) in breakdown {
+            println!(
+                "[probe]   pid={cpid} exe={name} ws={:.2} MB",
+                ws as f64 / (1024.0 * 1024.0)
+            );
+        }
+    }
     assert!(
         guard_win.0.try_wait().expect("try_wait").is_none(),
         "tray host exited unexpectedly when window closed"

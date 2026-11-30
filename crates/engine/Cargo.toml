@@ -8,6 +8,7 @@ license.workspace = true
 blake3.workspace = true
 chrono.workspace = true
 image.workspace = true
+notify.workspace = true
 pdfium-render.workspace = true
 quick-xml.workspace = true
 rusqlite.workspace = true
@@ -37,6 +38,7 @@ windows = { workspace = true, features = [
     "Win32_System_ProcessStatus",
     "Win32_System_Threading",
     "Win32_System_WinRT",
+    "Win32_System_WindowsProgramming",
     "Win32_UI_Shell",
 ] }
 

@@ -1,18 +1,21 @@
 use std::path::PathBuf;
+use std::sync::Arc;
+use std::time::Duration;
 
 use anyhow::Result;
 use clap::{Parser, Subcommand};
 use engine::brand;
 use engine::classifier::classify_document;
-use engine::db::Database;
+use engine::db::{Database, QueueStatus};
 use engine::extractors::CompositeExtractor;
+use engine::folders::{FolderMode, discover_known_folders};
 use engine::journal::Journal;
 use engine::naming::{NamingConfig, build_target_filename};
 use engine::ocr::WindowsOcrEngine;
 use engine::safety::Win32FileOps;
 use engine::sanitiser::sanitise_component;
+use engine::watcher::{FolderWatcher, SortOrchestrator};
 use serde::Serialize;
-use std::sync::Arc;
 
 #[derive(Debug, Parser)]
 #[command(name = brand::CLI_NAME, about = brand::TAGLINE, version)]
@@ -37,11 +40,97 @@ enum Commands {
     Sanitise { name: String },
     /// Extract, classify, and propose a safe filename for a single file (dry-run)
     Inspect { path: PathBuf },
+    /// Manage watched folders (Off, Suggest, Auto) and discover Known Folders
+    Folders {
+        #[command(subcommand)]
+        action: FolderCmd,
+    },
+    /// Scan a watched folder (by id or path) and optionally apply pending suggestions
+    Scan {
+        /// Folder ID or directory path
+        target: String,
+        /// Apply ready suggestions after scanning (still guarded by first-run dry-run & >50 checks)
+        #[arg(long)]
+        apply: bool,
+        /// Explicitly confirm batches larger than 50 files
+        #[arg(long)]
+        confirm_large: bool,
+    },
+    /// Inspect, edit, apply, resolve, or dismiss queued sorting items
+    Queue {
+        #[command(subcommand)]
+        action: QueueCmd,
+    },
+    /// Run live ReadDirectoryChangesW folder watcher
+    Watch {
+        /// Stop automatically after N seconds (default: run until Ctrl+C)
+        #[arg(long)]
+        seconds: Option<u64>,
+    },
     /// Inspect or undo journal batches
     Journal {
         #[command(subcommand)]
         action: JournalCmd,
     },
+}
+
+#[derive(Debug, Subcommand)]
+enum FolderCmd {
+    /// Discover Windows Known Folders (Downloads, Desktop, Documents) and OneDrive redirections
+    Discover,
+    /// List configured watched folders
+    List,
+    /// Add or update a watched folder
+    Add {
+        path: PathBuf,
+        #[arg(long, default_value = "suggest")]
+        mode: String,
+        #[arg(long)]
+        subfolders: bool,
+        #[arg(long)]
+        allow_network: bool,
+        #[arg(long)]
+        hydrate_cloud: bool,
+        #[arg(long)]
+        dest: Option<PathBuf>,
+    },
+    /// Change folder mode (off | suggest | auto)
+    Mode { folder_id: i64, mode: String },
+    /// Remove a watched folder
+    Remove { folder_id: i64 },
+}
+
+#[derive(Debug, Subcommand)]
+enum QueueCmd {
+    /// List queued sorting items
+    List {
+        #[arg(long)]
+        status: Option<String>,
+        #[arg(long)]
+        folder_id: Option<i64>,
+        #[arg(long, default_value_t = 50)]
+        limit: usize,
+    },
+    /// Apply specific queue IDs or all pending_review items
+    Apply {
+        ids: Vec<String>,
+        #[arg(long)]
+        all_pending: bool,
+        #[arg(long)]
+        confirm_large: bool,
+    },
+    /// Resolve a Not-Sure item with optional custom name/destination and apply
+    Resolve {
+        queue_id: String,
+        #[arg(long)]
+        name: Option<String>,
+        #[arg(long)]
+        dest: Option<String>,
+        #[arg(long)]
+        apply: bool,
+    },
+    /// Dismiss a queued item without moving the file
+    Dismiss { queue_id: String },
 }
 
 #[derive(Debug, Subcommand)]
@@ -64,6 +153,8 @@ struct StatusPayload {
     files: i64,
     batches: i64,
     unfinished_ops: i64,
+    watched_folders: usize,
+    queue_counts: engine::db::QueueCounts,
 }
 
 fn main() -> Result<()> {
@@ -79,6 +170,8 @@ fn main() -> Result<()> {
             let fs = Win32FileOps;
             let _ = Journal::reconcile_unfinished(&db, &fs)?;
             let stats = db.stats()?;
+            let folders = db.list_watched_folders()?;
+            let counts = db.queue_counts()?;
             let payload = StatusPayload {
                 app: brand::APP_NAME,
                 cli: brand::CLI_NAME,
@@ -87,19 +180,24 @@ fn main() -> Result<()> {
                 files: stats.file_count,
                 batches: stats.batch_count,
                 unfinished_ops: stats.unfinished_ops,
+                watched_folders: folders.len(),
+                queue_counts: counts,
             };
             if cli.json {
                 println!("{}", serde_json::to_string_pretty(&payload)?);
             } else {
                 println!(
-                    "{} ({}) — DB: {} (schema v{}, {} files, {} batches, {} unfinished ops)",
+                    "{} ({}) — DB: {} (schema v{}, {} files, {} batches, {} unfinished ops, {} watched folder(s), {} review / {} not-sure)",
                     payload.app,
                     payload.cli,
                     payload.db_path,
                     payload.schema_version,
                     payload.files,
                     payload.batches,
-                    payload.unfinished_ops
+                    payload.unfinished_ops,
+                    payload.watched_folders,
+                    payload.queue_counts.pending_review,
+                    payload.queue_counts.not_sure
                 );
             }
         }
@@ -143,6 +241,273 @@ fn main() -> Result<()> {
                 );
             }
         }
+        Commands::Folders { action } => {
+            let db = Database::open(&db_path)?;
+            let orch = SortOrchestrator::new(db.clone());
+            match action {
+                FolderCmd::Discover => {
+                    let known = discover_known_folders();
+                    if cli.json {
+                        println!("{}", serde_json::to_string_pretty(&known)?);
+                    } else {
+                        for k in known {
+                            let cloud = k
+                                .cloud_provider
+                                .as_deref()
+                                .map(|c| format!(" [{c}]"))
+                                .unwrap_or_default();
+                            println!("{} -> {}{cloud} (exists={})", k.label, k.path, k.exists);
+                        }
+                    }
+                }
+                FolderCmd::List => {
+                    let list = orch.list_folders()?;
+                    if cli.json {
+                        println!("{}", serde_json::to_string_pretty(&list)?);
+                    } else if list.is_empty() {
+                        println!("No watched folders configured yet.");
+                    } else {
+                        for f in list {
+                            println!(
+                                "[{}] {} ({}) mode={} first_run_done={} path={}",
+                                f.id,
+                                f.display_name,
+                                f.mode.as_str(),
+                                f.mode.as_str(),
+                                f.first_run_completed,
+                                f.path
+                            );
+                        }
+                    }
+                }
+                FolderCmd::Add {
+                    path,
+                    mode,
+                    subfolders,
+                    allow_network,
+                    hydrate_cloud,
+                    dest,
+                } => {
+                    let mode_enum = FolderMode::parse(&mode)?;
+                    let dest_str = dest.as_ref().map(|p| p.display().to_string());
+                    let folder = orch.add_watched_folder(
+                        &path,
+                        mode_enum,
+                        subfolders,
+                        allow_network,
+                        hydrate_cloud,
+                        dest_str.as_deref(),
+                    )?;
+                    if cli.json {
+                        println!("{}", serde_json::to_string_pretty(&folder)?);
+                    } else {
+                        println!(
+                            "Added watched folder [{}] {} (mode={})",
+                            folder.id,
+                            folder.path,
+                            folder.mode.as_str()
+                        );
+                    }
+                }
+                FolderCmd::Mode { folder_id, mode } => {
+                    let mode_enum = FolderMode::parse(&mode)?;
+                    let folder = orch.update_folder_mode(folder_id, mode_enum)?;
+                    if cli.json {
+                        println!("{}", serde_json::to_string_pretty(&folder)?);
+                    } else {
+                        println!("Folder [{}] mode -> {}", folder.id, folder.mode.as_str());
+                    }
+                }
+                FolderCmd::Remove { folder_id } => {
+                    orch.remove_folder(folder_id)?;
+                    if cli.json {
+                        println!(
+                            "{}",
+                            serde_json::to_string_pretty(
+                                &serde_json::json!({ "removed": folder_id })
+                            )?
+                        );
+                    } else {
+                        println!("Removed watched folder [{folder_id}].");
+                    }
+                }
+            }
+        }
+        Commands::Scan {
+            target,
+            apply,
+            confirm_large,
+        } => {
+            let db = Database::open(&db_path)?;
+            let _ = Journal::reconcile_unfinished(&db, &Win32FileOps)?;
+            let orch = SortOrchestrator::new(db.clone());
+            let folder_id = if let Ok(id) = target.parse::<i64>() {
+                id
+            } else {
+                let p = PathBuf::from(&target);
+                let existing = db
+                    .list_watched_folders()?
+                    .into_iter()
+                    .find(|f| f.path.eq_ignore_ascii_case(&target));
+                match existing {
+                    Some(f) => f.id,
+                    None => {
+                        orch.add_watched_folder(&p, FolderMode::Suggest, false, false, false, None)?
+                            .id
+                    }
+                }
+            };
+
+            let summary =
+                orch.scan_folder(folder_id, apply && !summary_dry_run_hint(&db, folder_id))?;
+            let apply_report = if apply && summary.auto_applied == 0 {
+                let pending =
+                    db.list_queue_items(Some(folder_id), Some(QueueStatus::PendingReview), 500)?;
+                let ids: Vec<String> = pending.into_iter().map(|i| i.id).collect();
+                if ids.is_empty() || (summary.dry_run && !confirm_large) {
+                    None
+                } else {
+                    Some(orch.apply_queue_items(&ids, confirm_large, None)?)
+                }
+            } else {
+                None
+            };
+
+            if cli.json {
+                println!(
+                    "{}",
+                    serde_json::to_string_pretty(&serde_json::json!({
+                        "scan": summary,
+                        "apply": apply_report,
+                    }))?
+                );
+            } else {
+                println!(
+                    "Scan folder [{}] {}: review={} not_sure={} cloud_skipped={} never_touch={} locked_retrying={} parked={} access_denied={} reconciled={} dry_run={}",
+                    summary.folder_id,
+                    summary.folder_path,
+                    summary.newly_queued_review,
+                    summary.not_sure,
+                    summary.skipped_cloud,
+                    summary.skipped_never_touch,
+                    summary.retrying_locked,
+                    summary.parked_locked,
+                    summary.access_denied,
+                    summary.reconciled_renames,
+                    summary.dry_run
+                );
+                if let Some(rep) = apply_report {
+                    println!(
+                        "Apply: batch={:?} applied={} needs_large_confirm={}",
+                        rep.batch_id, rep.applied_count, rep.needs_large_batch_confirmation
+                    );
+                }
+            }
+        }
+        Commands::Queue { action } => {
+            let db = Database::open(&db_path)?;
+            let orch = SortOrchestrator::new(db.clone());
+            match action {
+                QueueCmd::List {
+                    status,
+                    folder_id,
+                    limit,
+                } => {
+                    let status_filter = match status {
+                        Some(s) => Some(QueueStatus::parse(&s)?),
+                        None => None,
+                    };
+                    let items = db.list_queue_items(folder_id, status_filter, limit)?;
+                    if cli.json {
+                        println!("{}", serde_json::to_string_pretty(&items)?);
+                    } else if items.is_empty() {
+                        println!("Queue is empty.");
+                    } else {
+                        for i in items {
+                            println!(
+                                "{}  [{}] {:.0}%  {} -> {} ({})",
+                                i.id,
+                                i.status.as_str(),
+                                i.calibrated_confidence * 100.0,
+                                i.file_name,
+                                i.edited_name
+                                    .as_deref()
+                                    .or(i.proposed_name.as_deref())
+                                    .unwrap_or("-"),
+                                i.edited_dest_dir
+                                    .as_deref()
+                                    .or(i.proposed_dest_dir.as_deref())
+                                    .or(i.detail_reason.as_deref())
+                                    .unwrap_or("-")
+                            );
+                        }
+                    }
+                }
+                QueueCmd::Apply {
+                    ids,
+                    all_pending,
+                    confirm_large,
+                } => {
+                    let target_ids = if all_pending || ids.is_empty() {
+                        db.list_queue_items(None, Some(QueueStatus::PendingReview), 500)?
+                            .into_iter()
+                            .map(|i| i.id)
+                            .collect()
+                    } else {
+                        ids
+                    };
+                    let rep = orch.apply_queue_items(&target_ids, confirm_large, None)?;
+                    if cli.json {
+                        println!("{}", serde_json::to_string_pretty(&rep)?);
+                    } else {
+                        println!(
+                            "Applied {} item(s) (batch={:?}, needs_confirm={})",
+                            rep.applied_count, rep.batch_id, rep.needs_large_batch_confirmation
+                        );
+                    }
+                }
+                QueueCmd::Resolve {
+                    queue_id,
+                    name,
+                    dest,
+                    apply,
+                } => {
+                    let rep = orch.resolve_not_sure_item(&queue_id, name, dest, apply)?;
+                    if cli.json {
+                        println!("{}", serde_json::to_string_pretty(&rep)?);
+                    } else {
+                        println!("Resolved {queue_id} (apply={apply}).");
+                    }
+                }
+                QueueCmd::Dismiss { queue_id } => {
+                    orch.dismiss_queue_item(&queue_id)?;
+                    if cli.json {
+                        println!(
+                            "{}",
+                            serde_json::to_string_pretty(
+                                &serde_json::json!({ "dismissed": queue_id })
+                            )?
+                        );
+                    } else {
+                        println!("Dismissed {queue_id}.");
+                    }
+                }
+            }
+        }
+        Commands::Watch { seconds } => {
+            let db = Database::open(&db_path)?;
+            let _ = Journal::reconcile_unfinished(&db, &Win32FileOps)?;
+            let orch = Arc::new(SortOrchestrator::new(db));
+            let _watcher = FolderWatcher::start(Arc::clone(&orch))?;
+            if let Some(secs) = seconds {
+                std::thread::sleep(Duration::from_secs(secs));
+            } else {
+                println!("Watching folders with ReadDirectoryChangesW... Press Ctrl+C to stop.");
+                loop {
+                    std::thread::sleep(Duration::from_secs(60));
+                }
+            }
+        }
         Commands::Journal { action } => {
             let db = Database::open(&db_path)?;
             let fs = Win32FileOps;
@@ -184,4 +549,10 @@ fn main() -> Result<()> {
     }
 
     Ok(())
+}
+
+fn summary_dry_run_hint(db: &Database, folder_id: i64) -> bool {
+    db.get_watched_folder(folder_id)
+        .map(|f| !f.first_run_completed)
+        .unwrap_or(true)
 }

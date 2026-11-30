@@ -32,6 +32,12 @@ impl Drop for HandleGuard {
 
 /// Measures working set (bytes) of `root_pid` plus all descendant child processes (e.g. WebView2).
 pub fn process_tree_working_set_bytes(root_pid: u32) -> EngineResult<u64> {
+    let entries = process_tree_breakdown(root_pid)?;
+    Ok(entries.into_iter().map(|(_, _, ws)| ws).sum())
+}
+
+/// Returns `(pid, exe_name, working_set_bytes)` for `root_pid` and all descendant processes.
+pub fn process_tree_breakdown(root_pid: u32) -> EngineResult<Vec<(u32, String, u64)>> {
     let snap = unsafe { CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0) }.map_err(|e| {
         EngineError::Io {
             context: "taking Win32 process snapshot".to_string(),
@@ -41,6 +47,7 @@ pub fn process_tree_working_set_bytes(root_pid: u32) -> EngineResult<u64> {
     let _guard = HandleGuard(snap);
 
     let mut children: HashMap<u32, Vec<u32>> = HashMap::new();
+    let mut exe_names: HashMap<u32, String> = HashMap::new();
     let mut entry = PROCESSENTRY32W {
         dwSize: std::mem::size_of::<PROCESSENTRY32W>() as u32,
         ..Default::default()
@@ -48,6 +55,15 @@ pub fn process_tree_working_set_bytes(root_pid: u32) -> EngineResult<u64> {
 
     if unsafe { Process32FirstW(snap, &mut entry) }.is_ok() {
         loop {
+            let end = entry
+                .szExeFile
+                .iter()
+                .position(|&c| c == 0)
+                .unwrap_or(entry.szExeFile.len());
+            exe_names.insert(
+                entry.th32ProcessID,
+                String::from_utf16_lossy(&entry.szExeFile[..end]),
+            );
             children
                 .entry(entry.th32ParentProcessID)
                 .or_default()
@@ -68,7 +84,7 @@ pub fn process_tree_working_set_bytes(root_pid: u32) -> EngineResult<u64> {
         }
     }
 
-    let mut total = 0u64;
+    let mut out = Vec::with_capacity(pids.len());
     for pid in pids {
         if let Ok(proc_handle) = unsafe {
             OpenProcess(
@@ -91,12 +107,15 @@ pub fn process_tree_working_set_bytes(root_pid: u32) -> EngineResult<u64> {
             }
             .is_ok()
             {
-                total += counters.WorkingSetSize as u64;
+                let name = exe_names
+                    .remove(&pid)
+                    .unwrap_or_else(|| "unknown".to_string());
+                out.push((pid, name, counters.WorkingSetSize as u64));
             }
         }
     }
 
-    Ok(total)
+    Ok(out)
 }
 
 /// Enables EcoQoS power throttling and below-normal priority for background worker processes.

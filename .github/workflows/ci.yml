@@ -36,6 +36,18 @@ jobs:
       - name: Fetch pinned PDFium x64 binary
         run: cargo xtask fetch-pdfium --arch win-x64
 
+      - name: Ensure Windows OCR en-US pack is available
+        shell: pwsh
+        run: |
+          try {
+            $cap = Get-WindowsCapability -Online | Where-Object { $_.Name -like 'Language.OCR~~~en-US*' } | Select-Object -First 1
+            if ($cap -and $cap.State -ne 'Installed') {
+              Add-WindowsCapability -Online -Name $cap.Name
+            }
+          } catch {
+            Write-Host "::warning::Could not query/install Language.OCR~~~en-US: $_"
+          }
+
       - name: Format check
         run: cargo fmt --all -- --check
 
@@ -52,7 +64,7 @@ jobs:
         run: cargo xtask check-brand
 
       - name: Eval baseline gate
-        run: cargo xtask eval
+        run: cargo run --release -p xtask -- eval
 
       - uses: EmbarkStudios/cargo-deny-action@v2
         with:
