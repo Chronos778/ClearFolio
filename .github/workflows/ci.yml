@@ -66,9 +66,10 @@ jobs:
       - name: Eval baseline gate
         run: cargo run --release -p xtask -- eval
 
-      - uses: EmbarkStudios/cargo-deny-action@v2
-        with:
-          command: check licenses bans sources
+      - uses: taiki-e/install-action@cargo-deny
+
+      - name: Cargo deny check
+        run: cargo deny check licenses bans sources
 
   arm64:
     name: Windows ARM64 cross-build
