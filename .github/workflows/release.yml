@@ -36,7 +36,9 @@ jobs:
         run: cargo xtask fetch-pdfium --arch win-x64
 
       - name: Build release binaries (app, worker, cli)
-        run: cargo build --release -p app -p worker -p cli
+        run: |
+          cargo build --release -p app --features custom-protocol
+          cargo build --release -p worker -p cli
 
       - name: Stage portable bundle
         shell: pwsh

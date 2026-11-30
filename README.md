@@ -69,7 +69,8 @@ To stage a self-contained portable folder locally:
 ```powershell
 npm --prefix app/ui run build
 cargo xtask fetch-pdfium --arch win-x64
-cargo build --release -p app -p worker -p cli
+cargo build --release -p app --features custom-protocol
+cargo build --release -p worker -p cli
 cargo xtask stage-release --arch win-x64
 # Output: dist/ClearFolio-win-x64/ (ClearFolio.exe, worker.exe, clearfolio.exe, pdfium.dll)
 ```
