@@ -12,6 +12,7 @@ import {
   HelpCircle,
   History,
   Inbox,
+  Keyboard,
   Minimize2,
   Monitor,
   Moon,
@@ -23,6 +24,7 @@ import {
 } from "lucide-react";
 import { BRAND } from "./brand";
 import { FolderSetupTab } from "./components/FolderSetupTab";
+import { OnboardingCard, ShortcutsModal } from "./components/OnboardingCard";
 import { BlockedTab, NotSureTab, ReviewTab } from "./components/QueueTabs";
 import { RulesTab } from "./components/RulesTab";
 import { SearchTab } from "./components/SearchTab";
@@ -65,6 +67,14 @@ export default function App() {
   const [notice, setNotice] = useState<string | null>(null);
   const [rawFilename, setRawFilename] = useState("CON:Acme/Receipt*2026?.pdf");
   const [sanitiseOut, setSanitiseOut] = useState<SanitisePreviewDto | null>(null);
+  const [showShortcuts, setShowShortcuts] = useState(false);
+  const [onboardingDismissed, setOnboardingDismissed] = useState<boolean>(() => {
+    try {
+      return localStorage.getItem("clearfolio.onboardingDismissed") === "1";
+    } catch {
+      return false;
+    }
+  });
 
   useEffect(() => {
     document.documentElement.setAttribute("data-theme", theme);
@@ -494,6 +504,66 @@ export default function App() {
     }
   };
 
+  const handleDismissOnboarding = () => {
+    setOnboardingDismissed(true);
+    try {
+      localStorage.setItem("clearfolio.onboardingDismissed", "1");
+    } catch {
+      // ignore storage errors
+    }
+  };
+
+  useEffect(() => {
+    const onKeyDown = (e: KeyboardEvent) => {
+      const target = e.target as HTMLElement | null;
+      const inInput =
+        target?.tagName === "INPUT" ||
+        target?.tagName === "TEXTAREA" ||
+        target?.tagName === "SELECT" ||
+        target?.isContentEditable;
+
+      if (e.key === "Escape" && showShortcuts) {
+        setShowShortcuts(false);
+        return;
+      }
+      if ((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === "k") {
+        e.preventDefault();
+        setTab("search");
+        setTimeout(() => {
+          document.getElementById("hybrid-search-input")?.focus();
+        }, 30);
+        return;
+      }
+      if ((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === "r") {
+        e.preventDefault();
+        void handleScanAll();
+        return;
+      }
+      if (inInput) return;
+      if (e.key === "?") {
+        e.preventDefault();
+        setShowShortcuts((v) => !v);
+        return;
+      }
+      const tabOrder: NavTab[] = [
+        "review",
+        "not_sure",
+        "folders",
+        "rules",
+        "search",
+        "blocked",
+        "history",
+        "overview",
+      ];
+      const idx = Number(e.key) - 1;
+      if (idx >= 0 && idx < tabOrder.length) {
+        setTab(tabOrder[idx]);
+      }
+    };
+    window.addEventListener("keydown", onKeyDown);
+    return () => window.removeEventListener("keydown", onKeyDown);
+  });
+
   const blockedCount = blockedItems.length;
   const navItems: Array<{ id: NavTab; label: string; icon: typeof Activity; badge?: number }> = [
     { id: "review", label: "Review Queue", icon: Inbox, badge: reviewItems.length },
@@ -508,6 +578,12 @@ export default function App() {
 
   return (
     <MotionConfig reducedMotion="user">
+      <a
+        href="#main-content"
+        className="sr-only focus:not-sr-only focus:fixed focus:top-2 focus:left-2 focus:z-50 focus:px-3 focus:py-1.5 focus:rounded-md focus:bg-[var(--cf-accent)] focus:text-[var(--cf-accent-fg)] text-xs font-medium"
+      >
+        Skip to main content
+      </a>
       <div className="min-h-screen flex flex-col md:flex-row select-none">
         <nav
           aria-label="Primary navigation"
@@ -600,13 +676,15 @@ export default function App() {
           </div>
         </nav>
 
-        <main className="flex-1 p-5 md:p-7 overflow-y-auto max-w-5xl">
+        <main id="main-content" tabIndex={-1} className="flex-1 p-5 md:p-7 overflow-y-auto max-w-5xl outline-none">
           <header className="flex flex-wrap items-center justify-between gap-3 mb-6">
             <div>
               <h1 className="text-xl font-semibold tracking-tight">
                 {tab === "review" && "Review & Approve Proposed Changes"}
                 {tab === "not_sure" && "Not-Sure Inbox"}
                 {tab === "folders" && "Watched Folders & Cloud Rules"}
+                {tab === "rules" && "Plain-Language Rules & Local AI"}
+                {tab === "search" && "Hybrid Search & Duplicate Inspector"}
                 {tab === "blocked" && "Skipped, Cloud & Locked Files"}
                 {tab === "history" && "Journal History & Undo"}
                 {tab === "overview" && "Local Engine & Filename Safety"}
@@ -614,6 +692,15 @@ export default function App() {
               <p className="text-sm text-[var(--cf-text-muted)]">{BRAND.tagline}</p>
             </div>
             <div className="flex items-center gap-2">
+              <button
+                type="button"
+                onClick={() => setShowShortcuts(true)}
+                aria-label="Keyboard shortcuts (?)"
+                title="Keyboard shortcuts (?)"
+                className="cf-focus inline-flex items-center gap-1.5 px-2.5 py-1.5 rounded-lg text-sm border border-[var(--cf-border)] bg-[var(--cf-surface)] hover:bg-[var(--cf-surface-muted)]"
+              >
+                <Keyboard className="w-3.5 h-3.5" aria-hidden="true" />
+              </button>
               <button
                 type="button"
                 disabled={busy}
@@ -638,6 +725,26 @@ export default function App() {
               </button>
             </div>
           </header>
+
+          {state && state.watchedFolders.length === 0 && !onboardingDismissed && (
+            <div className="mb-5">
+              <OnboardingCard
+                knownFolders={state.knownFolders}
+                busy={busy}
+                onQuickAdd={async (path, mode) => {
+                  await handleAddFolder({
+                    path,
+                    mode,
+                    includeSubfolders: false,
+                    allowNetworkOrRemovable: false,
+                    hydrateCloudPlaceholders: false,
+                    destinationRoot: null,
+                  });
+                }}
+                onDismiss={handleDismissOnboarding}
+              />
+            </div>
+          )}
 
           {error && (
             <section
@@ -891,6 +998,7 @@ export default function App() {
           </motion.div>
         </main>
       </div>
+      <ShortcutsModal open={showShortcuts} onClose={() => setShowShortcuts(false)} />
     </MotionConfig>
   );
 }

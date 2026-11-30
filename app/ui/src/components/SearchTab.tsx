@@ -59,7 +59,11 @@ export function SearchTab({
         </div>
 
         <form onSubmit={(e) => void handleSearchSubmit(e)} className="flex gap-2">
+          <label htmlFor="hybrid-search-input" className="sr-only">
+            Search indexed files
+          </label>
           <input
+            id="hybrid-search-input"
             type="text"
             value={query}
             onChange={(e) => setQuery(e.target.value)}

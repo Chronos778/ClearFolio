@@ -631,7 +631,10 @@ fn setup_tray(app: &AppHandle, quitting: Arc<AtomicBool>) -> tauri::Result<()> {
 
     let mut tray = TrayIconBuilder::with_id("main-tray")
         .menu(&menu)
-        .tooltip(brand::APP_NAME)
+        .tooltip(format!(
+            "{} — Private on-device file organizer",
+            brand::APP_NAME
+        ))
         .show_menu_on_left_click(false)
         .on_menu_event(move |app, event| match event.id.as_ref() {
             "open" => open_or_focus_main_window(app),
