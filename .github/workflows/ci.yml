@@ -64,7 +64,7 @@ jobs:
         run: cargo xtask check-brand
 
       - name: Eval baseline gate
-        run: cargo run -p xtask -- eval
+        run: cargo run --release -p xtask -- eval
 
       - uses: taiki-e/install-action@cargo-deny
 
