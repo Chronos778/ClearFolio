@@ -1,5 +1,5 @@
 export type ThemeMode = "auto" | "light" | "dark";
-export type NavTab = "review" | "not_sure" | "folders" | "rules" | "search" | "blocked" | "history" | "overview";
+export type NavTab = "organize" | "search" | "rules" | "history";
 export type FolderMode = "off" | "suggest" | "auto";
 export type QueueStatus =
   | "pending_review"
@@ -291,6 +291,19 @@ export interface NearDuplicatePair {
 export interface DuplicateReport {
   exactGroups: ExactDuplicateGroup[];
   nearPairs: NearDuplicatePair[];
+}
+
+export interface OrganizeNowReport {
+  folderId: number;
+  sortedRoot: string;
+  organizedCount: number;
+  heldByRules: number;
+  skippedCloud: number;
+  skippedNeverTouch: number;
+  parkedLocked: number;
+  accessDenied: number;
+  batchId: string | null;
+  errors: string[];
 }
 
 export function parseDecision(raw: string | null): ClassificationDecision | null {

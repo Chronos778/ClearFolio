@@ -99,13 +99,20 @@ fn duplicate_detection_finds_exact_blake3_and_near_duplicates() {
     let db = Database::open(&dir.path().join("index.db")).expect("db");
     let embedder = LocalFeatureEmbedder::new();
 
+    let p_a = dir.path().join("bill.pdf");
+    let p_b = dir.path().join("bill (1).pdf");
+    let p_c = dir.path().join("bill_v2.pdf");
+    fs::write(&p_a, b"same").expect("write a");
+    fs::write(&p_b, b"same").expect("write b");
+    fs::write(&p_c, b"v2").expect("write c");
+
     // Two exact duplicates (same blake3)
     let id_a = db
         .upsert_file(&IndexedFileInput {
             volume_serial: Some(1),
             file_id_high: Some(0),
             file_id_low: Some(1),
-            path: "C:\\Downloads\\bill.pdf".to_string(),
+            path: p_a.display().to_string(),
             file_name: "bill.pdf".to_string(),
             extension: "pdf".to_string(),
             size_bytes: 500,
@@ -121,7 +128,7 @@ fn duplicate_detection_finds_exact_blake3_and_near_duplicates() {
             volume_serial: Some(1),
             file_id_high: Some(0),
             file_id_low: Some(2),
-            path: "C:\\Downloads\\bill (1).pdf".to_string(),
+            path: p_b.display().to_string(),
             file_name: "bill (1).pdf".to_string(),
             extension: "pdf".to_string(),
             size_bytes: 500,
@@ -138,7 +145,7 @@ fn duplicate_detection_finds_exact_blake3_and_near_duplicates() {
             volume_serial: Some(1),
             file_id_high: Some(0),
             file_id_low: Some(3),
-            path: "C:\\Downloads\\bill_v2.pdf".to_string(),
+            path: p_c.display().to_string(),
             file_name: "bill_v2.pdf".to_string(),
             extension: "pdf".to_string(),
             size_bytes: 510,

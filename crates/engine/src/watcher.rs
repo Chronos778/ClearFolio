@@ -74,6 +74,21 @@ pub struct ApplyReport {
     pub errors: Vec<String>,
 }
 
+#[derive(Debug, Clone, Serialize, Deserialize, Default)]
+#[serde(rename_all = "camelCase")]
+pub struct OrganizeNowReport {
+    pub folder_id: i64,
+    pub sorted_root: String,
+    pub organized_count: usize,
+    pub held_by_rules: usize,
+    pub skipped_cloud: usize,
+    pub skipped_never_touch: usize,
+    pub parked_locked: usize,
+    pub access_denied: usize,
+    pub batch_id: Option<String>,
+    pub errors: Vec<String>,
+}
+
 /// Core M2 sorting loop coordinator: folder policies, readiness, extraction, review queue, and journaled apply.
 pub struct SortOrchestrator {
     db: Database,
@@ -206,7 +221,14 @@ impl SortOrchestrator {
             )
         })?;
         self.cancel_requested.store(false, Ordering::SeqCst);
+        self.scan_folder_inner(folder_id, allow_auto_apply)
+    }
 
+    fn scan_folder_inner(
+        &self,
+        folder_id: i64,
+        allow_auto_apply: bool,
+    ) -> EngineResult<ScanSummary> {
         let folder = self.db.get_watched_folder(folder_id)?;
         let watch_root = PathBuf::from(&folder.path);
         validate_watched_folder_candidate(&watch_root, folder.allow_network_or_removable)?;
@@ -354,7 +376,6 @@ impl SortOrchestrator {
                             existing_status,
                             QueueStatus::PendingReview
                                 | QueueStatus::NotSure
-                                | QueueStatus::Applied
                                 | QueueStatus::Dismissed
                         )
                     {
@@ -367,8 +388,19 @@ impl SortOrchestrator {
                     }
 
                     let ntfs = query_ntfs_file_id(&path).ok();
-                    let blake3 = fs.blake3_file(&path)?;
-                    let extracted = self.extractor.extract_file(&path)?;
+                    let Ok(blake3) = fs.blake3_file(&path) else {
+                        continue;
+                    };
+                    let extracted = match self.extractor.extract_file(&path) {
+                        Ok(c) => c,
+                        Err(e) => crate::traits::ExtractedContent {
+                            text: String::new(),
+                            language_hint: None,
+                            page_count: 0,
+                            needs_ocr: false,
+                            metadata: serde_json::json!({ "extract_error": e.to_string() }),
+                        },
+                    };
                     let llm = StructuredFallbackLlm;
                     let mut decision = classify_with_ensemble(&path, &extracted, Some(&llm));
                     let active_rules = self.db.list_user_rules(true).unwrap_or_default();
@@ -393,7 +425,13 @@ impl SortOrchestrator {
                                 }
                                 dest
                             }
-                            None => compute_dest_dir(&folder, &decision),
+                            None => {
+                                if decision.doc_type == crate::traits::DocType::Other {
+                                    smart_fallback_dest_dir(&folder, &path)
+                                } else {
+                                    compute_dest_dir(&folder, &decision)
+                                }
+                            }
                         };
                     let decision_json =
                         serde_json::to_string(&decision).unwrap_or_else(|_| "{}".to_string());
@@ -491,6 +529,71 @@ impl SortOrchestrator {
         }
 
         Ok(summary)
+    }
+
+    /// One-click folder organization: marks first run confirmed, scans the folder,
+    /// and immediately applies all ready items (including smart extension fallbacks)
+    /// while still respecting Never-Touch, Cloud Placeholders, Locked files, and user rules.
+    pub fn organize_folder_now(
+        &self,
+        folder_id: i64,
+        progress_cb: Option<&dyn Fn(SortProgress)>,
+    ) -> EngineResult<OrganizeNowReport> {
+        let _guard = self.work_lock.lock().map_err(|_| {
+            EngineError::actionable(
+                "E_WORK_LOCK_POISONED",
+                "Sorting worker mutex is poisoned.",
+                "A prior operation thread terminated unexpectedly.",
+                "Restart ClearFolio; all completed operations remain safe in SQLite.",
+            )
+        })?;
+        self.cancel_requested.store(false, Ordering::SeqCst);
+        self.db.mark_folder_first_run_completed(folder_id)?;
+        let _ = self.db.requeue_undone_for_folder(folder_id);
+
+        let folder = self.db.get_watched_folder(folder_id)?;
+        let sorted_root = default_sorted_root(&folder).display().to_string();
+        let scan = self.scan_folder_inner(folder_id, false)?;
+
+        let review =
+            self.db
+                .list_queue_items(Some(folder_id), Some(QueueStatus::PendingReview), 2000)?;
+        let not_sure =
+            self.db
+                .list_queue_items(Some(folder_id), Some(QueueStatus::NotSure), 2000)?;
+
+        let mut to_apply: Vec<String> = review.into_iter().map(|i| i.id).collect();
+        let mut held_by_rules = 0usize;
+        for item in not_sure {
+            let held = item
+                .not_sure_reason
+                .as_deref()
+                .is_some_and(|r| r.starts_with("Matched user rule:"));
+            if held {
+                held_by_rules += 1;
+            } else {
+                to_apply.push(item.id);
+            }
+        }
+
+        let apply = if to_apply.is_empty() {
+            ApplyReport::default()
+        } else {
+            self.apply_queue_items_inner(&to_apply, true, progress_cb)?
+        };
+
+        Ok(OrganizeNowReport {
+            folder_id,
+            sorted_root,
+            organized_count: apply.applied_count,
+            held_by_rules,
+            skipped_cloud: scan.skipped_cloud,
+            skipped_never_touch: scan.skipped_never_touch,
+            parked_locked: scan.parked_locked,
+            access_denied: scan.access_denied,
+            batch_id: apply.batch_id,
+            errors: apply.errors,
+        })
     }
 
     pub fn apply_queue_items(
@@ -632,6 +735,20 @@ impl SortOrchestrator {
         for item in &eligible {
             self.db
                 .set_queue_status(&item.id, QueueStatus::Applied, None, Some(&batch_id))?;
+        }
+
+        if let Ok(ops) = Journal::batch_ops(&self.db, &batch_id) {
+            for op in ops {
+                if op.status == "Completed" {
+                    let dest_name = Path::new(&op.dest_path)
+                        .file_name()
+                        .and_then(|s| s.to_str())
+                        .unwrap_or_default();
+                    let _ =
+                        self.db
+                            .update_file_path_by_path(&op.source_path, &op.dest_path, dest_name);
+                }
+            }
         }
 
         for fid in touched_folders {
@@ -997,6 +1114,34 @@ enum WatcherCmd {
 }
 
 /// Live `ReadDirectoryChangesW` (`notify`) watcher daemon driving debounced scans and retries with ~0% idle CPU.
+fn smart_fallback_dest_dir(folder: &WatchedFolder, path: &Path) -> PathBuf {
+    let base = default_sorted_root(folder);
+    let ext = path
+        .extension()
+        .and_then(|s| s.to_str())
+        .unwrap_or_default()
+        .to_ascii_lowercase();
+    match ext.as_str() {
+        "mp4" | "mkv" | "mov" | "avi" | "webm" | "wmv" | "flv" | "m4v" => {
+            base.join("Media").join("Videos")
+        }
+        "mp3" | "wav" | "m4a" | "flac" | "ogg" | "opus" | "aac" => base.join("Media").join("Audio"),
+        "png" | "jpg" | "jpeg" | "webp" | "gif" | "bmp" | "heic" | "svg" | "ico" | "tif"
+        | "tiff" => base.join("Media").join("Images"),
+        "pdf" => base.join("Documents").join("PDFs"),
+        "docx" | "doc" | "xlsx" | "xls" | "pptx" | "ppt" | "csv" | "odt" | "ods" | "odp"
+        | "rtf" => base.join("Documents").join("Office"),
+        "txt" | "md" | "epub" | "mobi" => base.join("Documents").join("Text"),
+        "ttf" | "otf" | "woff" | "woff2" => base.join("Packages").join("Fonts"),
+        "iso" | "img" | "vhd" | "vhdx" => base.join("Packages").join("DiskImages"),
+        "exe" | "msi" | "msix" | "appx" => base.join("Packages").join("Installers"),
+        "zip" | "7z" | "rar" | "tar" | "gz" | "xz" | "bz2" => {
+            base.join("Packages").join("Archives")
+        }
+        _ => base.join("General"),
+    }
+}
+
 pub struct FolderWatcher {
     cmd_tx: Sender<WatcherCmd>,
     worker: Option<JoinHandle<()>>,

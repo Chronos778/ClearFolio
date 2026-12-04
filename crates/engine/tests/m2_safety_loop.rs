@@ -353,3 +353,83 @@ fn live_notify_watcher_detects_new_file_and_queues_it() {
         "ReadDirectoryChangesW watcher should enqueue live_receipt.txt"
     );
 }
+
+#[test]
+fn organize_folder_now_sorts_mixed_files_updates_search_paths_and_handles_special_fts_chars() {
+    let tmp = TempDir::new().expect("tempdir");
+    let root = tmp.path().join("MessyDownloads");
+    fs::create_dir_all(&root).expect("mkdir");
+
+    let video = root.join("clip-2026.mp4");
+    let doc = root.join("lecture-notes.pdf");
+    let archive = root.join("bundle.zip");
+    let invoice = root.join("acme-bill.txt");
+
+    fs::write(&video, b"fake mp4").expect("video");
+    fs::write(&doc, b"not-a-real-pdf-header").expect("doc");
+    fs::write(&archive, b"PK\x03\x04").expect("zip");
+    fs::write(
+        &invoice,
+        "TAX INVOICE\nVendor: Acme Corp\nTotal Due: $250.00\nDate: 2026-12-01\n",
+    )
+    .expect("inv");
+
+    let db = Database::open(&tmp.path().join("index.db")).expect("db");
+    let orch = SortOrchestrator::with_readiness_config(
+        db.clone(),
+        ReadinessConfig {
+            stability_window: Duration::from_millis(0),
+            ..ReadinessConfig::default()
+        },
+    );
+    let folder = orch
+        .add_watched_folder(&root, FolderMode::Auto, false, false, false, None)
+        .expect("add");
+
+    let report = orch.organize_folder_now(folder.id, None).expect("organize");
+    assert_eq!(report.organized_count, 4);
+    assert!(!video.exists());
+    assert!(!doc.exists());
+    assert!(!archive.exists());
+    assert!(!invoice.exists());
+
+    let has_ext = |dir: &std::path::Path, ext: &str| {
+        fs::read_dir(dir)
+            .ok()
+            .into_iter()
+            .flatten()
+            .flatten()
+            .any(|e| {
+                e.path()
+                    .extension()
+                    .and_then(|s| s.to_str())
+                    .is_some_and(|s| s.eq_ignore_ascii_case(ext))
+            })
+    };
+    assert!(has_ext(&root.join("Sorted/Media/Videos"), "mp4"));
+    assert!(has_ext(&root.join("Sorted/Documents/PDFs"), "pdf"));
+    assert!(has_ext(&root.join("Sorted/Packages/Archives"), "zip"));
+
+    // Search with punctuation (hyphens + dots) must not fail FTS5 and must return the NEW moved path!
+    let embedder = engine::search::LocalFeatureEmbedder::new();
+    let hits = engine::search::hybrid_search(&db, "clip-2026.mp4", 5, &embedder).expect("search");
+    assert!(!hits.is_empty());
+    assert!(
+        hits[0].path.contains("Sorted"),
+        "expected moved path in search result, got {}",
+        hits[0].path
+    );
+    assert!(std::path::Path::new(&hits[0].path).exists());
+
+    // Undo restores all 4 files back to root, and a subsequent explicit Organize Now re-organizes them!
+    let batch_id = report.batch_id.expect("batch id");
+    let undo = Journal::undo_batch(&db, &Win32FileOps, &batch_id).expect("undo");
+    assert_eq!(undo.reverted, 4);
+    assert!(video.exists() && doc.exists() && archive.exists() && invoice.exists());
+
+    let report2 = orch
+        .organize_folder_now(folder.id, None)
+        .expect("re-organize");
+    assert_eq!(report2.organized_count, 4);
+    assert!(!video.exists() && !doc.exists() && !archive.exists() && !invoice.exists());
+}

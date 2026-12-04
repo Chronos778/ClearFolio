@@ -367,6 +367,15 @@ impl Database {
     }
 
     pub fn search_fts(&self, query: &str, limit: usize) -> EngineResult<Vec<FtsHit>> {
+        let safe_tokens: Vec<String> = query
+            .split(|c: char| !c.is_alphanumeric() && c != '_')
+            .filter(|t| !t.is_empty())
+            .map(|t| format!("\"{}\"*", t.replace('"', "")))
+            .collect();
+        if safe_tokens.is_empty() {
+            return Ok(Vec::new());
+        }
+        let safe_query = safe_tokens.join(" OR ");
         self.with_conn("running FTS5 query", |conn| {
             let mut stmt = conn.prepare(
                 "SELECT f.id, f.path, f.file_name, bm25(files_fts) AS rank
@@ -376,7 +385,7 @@ impl Database {
                  ORDER BY rank ASC
                  LIMIT ?2",
             )?;
-            let rows = stmt.query_map(params![query, limit as i64], |r| {
+            let rows = stmt.query_map(params![safe_query, limit as i64], |r| {
                 Ok(FtsHit {
                     file_id: r.get(0)?,
                     path: r.get(1)?,
@@ -848,6 +857,19 @@ impl Database {
                 params![batch_id, now],
             )?;
             Ok(changed)
+        })
+    }
+
+    pub fn requeue_undone_for_folder(&self, folder_id: i64) -> EngineResult<usize> {
+        self.with_conn("requeueing undone items for explicit organize", |conn| {
+            let deleted = conn.execute(
+                "DELETE FROM sort_queue
+                 WHERE folder_id = ?1
+                   AND status = 'dismissed'
+                   AND detail_reason LIKE 'Reverted by Undo%'",
+                params![folder_id],
+            )?;
+            Ok(deleted)
         })
     }
 

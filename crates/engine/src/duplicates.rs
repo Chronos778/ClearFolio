@@ -51,7 +51,14 @@ fn dot(a: &[f32], b: &[f32]) -> f32 {
 
 /// Finds exact BLAKE3 duplicate groups and near-duplicate pairs above `near_threshold`.
 pub fn detect_duplicates(db: &Database, near_threshold: f32) -> EngineResult<DuplicateReport> {
-    let exact_groups = db.find_exact_duplicate_groups()?;
+    let exact_groups: Vec<ExactDuplicateGroup> = db
+        .find_exact_duplicate_groups()?
+        .into_iter()
+        .filter_map(|mut g| {
+            g.files.retain(|f| std::path::Path::new(&f.path).exists());
+            (g.files.len() > 1).then_some(g)
+        })
+        .collect();
     let rows = db.list_embeddings_for_model(LOCAL_EMBEDDER_MODEL_ID, Modality::Text)?;
 
     let mut decoded: Vec<(i64, Vec<f32>)> = rows
@@ -70,7 +77,10 @@ pub fn detect_duplicates(db: &Database, near_threshold: f32) -> EngineResult<Dup
                     db.get_indexed_file_with_text(decoded[j].0)?,
                 )
             {
-                if fa.blake3 == fb.blake3 {
+                if fa.blake3 == fb.blake3
+                    || !std::path::Path::new(&fa.path).exists()
+                    || !std::path::Path::new(&fb.path).exists()
+                {
                     continue;
                 }
                 near_pairs.push(NearDuplicatePair {

@@ -257,6 +257,10 @@ pub fn compile_plain_language_rule(plain_language: &str) -> EngineResult<Compile
         }
     }
 
+    if spec.extension.is_none() && contains_word(&lower, "pdf") || contains_word(&lower, "pdfs") {
+        spec.extension = Some("pdf".to_string());
+    }
+
     if spec.doc_type.is_none()
         && spec.vendor_contains.is_none()
         && spec.text_contains.is_none()

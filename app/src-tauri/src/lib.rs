@@ -19,7 +19,9 @@ use engine::search::{
     hybrid_search as run_hybrid_search,
 };
 use engine::traits::{CompiledRuleDraft, InferenceTier, Transcriber, Transcript};
-use engine::watcher::{ApplyReport, FolderWatcher, ScanSummary, SortOrchestrator};
+use engine::watcher::{
+    ApplyReport, FolderWatcher, OrganizeNowReport, ScanSummary, SortOrchestrator,
+};
 use engine::worker_client::{
     DEFAULT_WORKER_MEMORY_CAP_BYTES, WorkerClient, WorkerReply, resolve_worker_executable,
 };
@@ -145,9 +147,24 @@ fn get_app_state(state: State<'_, AppState>) -> Result<AppStateDto, CommandError
 #[tauri::command]
 async fn pick_folder(window: WebviewWindow) -> Result<Option<String>, CommandErrorDto> {
     let owner_bits = window.hwnd().ok().map(|h| h.0 as isize);
-    tauri::async_runtime::spawn_blocking(move || open_native_folder_dialog(owner_bits))
-        .await
+    let (tx, rx) = std::sync::mpsc::channel();
+    let app_handle = window.app_handle().clone();
+    app_handle
+        .run_on_main_thread(move || {
+            let res = open_native_folder_dialog(owner_bits);
+            let _ = tx.send(res);
+        })
         .map_err(|e| {
+            CommandErrorDto::internal(
+                "E_DIALOG_DISPATCH",
+                "Could not open folder picker on UI thread.",
+                e.to_string(),
+                "Retry selecting a folder.",
+            )
+        })?;
+
+    tauri::async_runtime::spawn_blocking(move || {
+        rx.recv().map_err(|e| {
             CommandErrorDto::internal(
                 "E_DIALOG_JOIN",
                 "Folder picker task failed.",
@@ -155,6 +172,16 @@ async fn pick_folder(window: WebviewWindow) -> Result<Option<String>, CommandErr
                 "Retry selecting a folder.",
             )
         })?
+    })
+    .await
+    .map_err(|e| {
+        CommandErrorDto::internal(
+            "E_DIALOG_JOIN",
+            "Folder picker task failed.",
+            e.to_string(),
+            "Retry selecting a folder.",
+        )
+    })?
 }
 
 fn open_native_folder_dialog(owner_bits: Option<isize>) -> Result<Option<String>, CommandErrorDto> {
@@ -476,6 +503,14 @@ fn compile_and_add_rule(
     name: Option<String>,
     priority: Option<i64>,
 ) -> Result<UserRuleRecord, CommandErrorDto> {
+    if plain_language.trim().chars().count() > 500 {
+        return Err(CommandErrorDto::internal(
+            "E_RULE_TOO_LONG",
+            "Rule text is too long (maximum 500 characters).",
+            "Long rule descriptions cannot be compiled safely.".to_string(),
+            "Shorten the rule to a concise single sentence.",
+        ));
+    }
     let draft = compile_plain_language_rule(&plain_language).map_err(CommandErrorDto::from)?;
     let now = Utc::now().to_rfc3339();
     let rule_name = name
@@ -555,6 +590,80 @@ fn transcribe_audio(path: String) -> Result<Transcript, CommandErrorDto> {
     transcriber
         .transcribe(&PathBuf::from(path))
         .map_err(CommandErrorDto::from)
+}
+
+#[tauri::command]
+async fn organize_folder_now(
+    app: AppHandle,
+    state: State<'_, AppState>,
+    folder_id: i64,
+) -> Result<OrganizeNowReport, CommandErrorDto> {
+    let orch = Arc::clone(&state.orchestrator);
+    tauri::async_runtime::spawn_blocking(move || {
+        orch.organize_folder_now(
+            folder_id,
+            Some(&|progress| {
+                let _ = app.emit("sort-progress", progress);
+            }),
+        )
+    })
+    .await
+    .map_err(|e| {
+        CommandErrorDto::internal(
+            "E_ORGANIZE_TASK",
+            "Could not organize folder.",
+            e.to_string(),
+            "Retry organizing the folder.",
+        )
+    })?
+    .map_err(CommandErrorDto::from)
+}
+
+#[tauri::command]
+fn open_path_in_explorer(path: String) -> Result<(), CommandErrorDto> {
+    let target = PathBuf::from(&path);
+    let dir_or_file = if target.exists() {
+        target
+    } else if let Some(parent) = target.parent().filter(|p| p.exists()) {
+        parent.to_path_buf()
+    } else {
+        return Err(CommandErrorDto::internal(
+            "E_PATH_NOT_FOUND",
+            "Path does not exist.",
+            format!("Could not find '{}'.", path),
+            "Refresh the folder view.",
+        ));
+    };
+
+    #[cfg(windows)]
+    {
+        let canonical = std::fs::canonicalize(&dir_or_file).unwrap_or(dir_or_file.clone());
+        let raw = canonical.to_string_lossy();
+        let clean = raw.strip_prefix(r"\\?\").unwrap_or(&raw).to_string();
+        if clean.starts_with(r"\\") {
+            return Err(CommandErrorDto::internal(
+                "E_REMOTE_PATH_BLOCKED",
+                "Cannot open network UNC paths directly.",
+                format!("Blocked remote path '{clean}'."),
+                "Open local drive paths only.",
+            ));
+        }
+        let mut cmd = std::process::Command::new("explorer.exe");
+        if dir_or_file.is_file() {
+            cmd.arg(format!("/select,{clean}"));
+        } else {
+            cmd.arg(&clean);
+        }
+        let _ = cmd.spawn().map_err(|e| {
+            CommandErrorDto::internal(
+                "E_EXPLORER",
+                "Could not open Windows Explorer.",
+                e.to_string(),
+                "Open the folder manually in File Explorer.",
+            )
+        })?;
+    }
+    Ok(())
 }
 
 #[tauri::command]
@@ -740,6 +849,8 @@ pub fn run() {
             reindex_embeddings,
             find_duplicates,
             transcribe_audio,
+            organize_folder_now,
+            open_path_in_explorer,
             destroy_main_window
         ])
         .setup(move |app| {
